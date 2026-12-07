@@ -97,6 +97,11 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
     height: Pixels(750.),
 };
 
+/// A dashed underline's dash and gap lengths as multiples of the stroke
+/// thickness, keeping dash proportions consistent across font sizes.
+const UNDERLINE_DASH: f32 = 3.0;
+const UNDERLINE_DASH_GAP: f32 = 3.0;
+
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DispatchPhase {
@@ -3954,6 +3959,10 @@ impl Window {
         exclusions: &[Range<ScaledPixels>],
     ) {
         self.invalidator.debug_assert_paint();
+        if style.dashed && !style.wavy {
+            self.paint_dashed_underline(origin, width, style, exclusions);
+            return;
+        }
         let underline = self.underline(origin, width, style);
         if exclusions.is_empty() {
             self.next_frame.scene.insert_primitive(underline);
@@ -5627,8 +5636,47 @@ impl Window {
         style: &UnderlineStyle,
     ) {
         self.invalidator.debug_assert_paint();
+        if style.dashed && !style.wavy {
+            self.paint_dashed_underline(origin, width, style, &[]);
+            return;
+        }
         let underline = self.underline(origin, width, style);
         self.next_frame.scene.insert_primitive(underline);
+    }
+
+    fn paint_dashed_underline(
+        &mut self,
+        origin: Point<Pixels>,
+        width: Pixels,
+        style: &UnderlineStyle,
+        exclusions: &[Range<ScaledPixels>],
+    ) {
+        let dash = style.thickness * UNDERLINE_DASH;
+        let period = dash + style.thickness * UNDERLINE_DASH_GAP;
+        if period <= px(0.) || width <= px(0.) {
+            return;
+        }
+
+        let solid = UnderlineStyle {
+            dashed: false,
+            ..*style
+        };
+        let mut offset = px(0.);
+
+        while offset < width {
+            let length = dash.min(width - offset);
+            if exclusions.is_empty() {
+                self.paint_underline(origin + point(offset, px(0.)), length, &solid);
+            } else {
+                self.paint_underline_with_exclusions(
+                    origin + point(offset, px(0.)),
+                    length,
+                    &solid,
+                    exclusions,
+                );
+            }
+            offset += period;
+        }
     }
 
     /// Paint a strikethrough into the scene for the next frame at the current z-index.
@@ -11030,6 +11078,7 @@ mod tests {
                                 thickness: px(thickness as f32 / 4.),
                                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
                                 wavy,
+                                dashed: false,
                             };
                             let bounds = Bounds::new(
                                 point(snap(origin), snap(-origin)),
@@ -11115,6 +11164,7 @@ mod tests {
                 thickness: px(1.),
                 color: None,
                 wavy: true,
+                dashed: false,
             };
             let origin = point(px(2.888_183_8), px(15.357_917));
             let width = px(23.848_145) - origin.x;
@@ -11157,6 +11207,7 @@ mod tests {
                 thickness: px(2.),
                 color: Some(hsla(0.25, 0.5, 0.75, 0.5)),
                 wavy: true,
+                dashed: false,
             };
             let origin = point(px(-1.25), px(9.25));
             let width = px(24.);
@@ -11209,6 +11260,7 @@ mod tests {
                 thickness: px(1.),
                 color: None,
                 wavy: true,
+                dashed: false,
             };
             let origin = point(px(-4.), px(-1.));
             let width = px(8.);

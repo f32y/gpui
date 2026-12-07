@@ -659,6 +659,7 @@ fn paint_line(
                                     color: Some(run_underline.color.unwrap_or(style_run.color)),
                                     thickness: run_underline.thickness,
                                     wavy: run_underline.wavy,
+                                    dashed: run_underline.dashed,
                                 },
                                 style_run_start..style_run_start + style_run.len as usize,
                             ));
@@ -1011,6 +1012,7 @@ mod tests {
                 thickness: px(1.),
                 color: Some(hsla(0., 1., 0.5, 1.)),
                 wavy: true,
+                dashed: false,
             };
             let last_style = UnderlineStyle {
                 color: Some(hsla(0.5, 1., 0.5, 1.)),
@@ -1159,6 +1161,7 @@ mod tests {
                 thickness: px(1.),
                 color: Some(black()),
                 wavy: true,
+                dashed: false,
             };
             let last_style = UnderlineStyle {
                 wavy: false,
@@ -1238,6 +1241,7 @@ mod tests {
                 thickness: px(1.),
                 color: Some(black()),
                 wavy: true,
+                dashed: false,
             };
             for zero_advance in [false, true] {
                 let line = underline_test_line(
