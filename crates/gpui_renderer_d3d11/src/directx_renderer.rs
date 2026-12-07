@@ -2951,7 +2951,10 @@ mod tests {
     };
     use crate::host_backdrop::windows_build_number;
     use anyhow::Result;
-    use gpui::{DevicePixels, Scene, WindowBackgroundAppearance, size};
+    use gpui::{
+        BackdropBlur, Bounds, ContentMask, DevicePixels, Quad, ScaledPixels, Scene,
+        WindowBackgroundAppearance, black, point, red, size, white,
+    };
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D11::D3D11_COLOR_WRITE_ENABLE_ALPHA;
     use windows::Win32::System::Ole::OleInitialize;
@@ -3092,6 +3095,63 @@ mod tests {
             renderer.handle_device_lost_impl(&devices)?;
             BACKDROP_FAILURE.with(|failure| assert!(failure.get().is_none()));
             assert_opaque_surface_draws(&mut renderer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backdrop_blur_preserves_alpha_and_restores_the_viewport() -> Result<()> {
+        let window = TestWindow::new()?;
+        let devices = DirectXDevices::new(false)?;
+        let mut renderer = new_test_renderer(window.0, &devices)?;
+        renderer.try_resize(size(DevicePixels(64), DevicePixels(64)))?;
+        let bounds = |x, y, width, height| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let content_mask = ContentMask {
+            bounds: bounds(0., 0., 64., 64.),
+        };
+
+        for alpha in [1., 0.5] {
+            let mut scene = Scene::default();
+            for (x, color) in [(0., black()), (32., white())] {
+                scene.insert_primitive(Quad {
+                    bounds: bounds(x, 0., 32., 64.),
+                    content_mask,
+                    background: color.opacity(alpha).into(),
+                    ..Default::default()
+                });
+            }
+            scene.insert_primitive(BackdropBlur {
+                bounds: bounds(8., 8., 48., 48.),
+                content_mask,
+                sigma: ScaledPixels(4.),
+                opacity: 1.,
+                ..Default::default()
+            });
+            scene.insert_primitive(Quad {
+                bounds: bounds(52., 54., 10., 8.),
+                content_mask,
+                background: red().into(),
+                ..Default::default()
+            });
+            scene.finish();
+
+            let image =
+                renderer.render_to_image(&scene, WindowBackgroundAppearance::Transparent)?;
+            let image_pixel = |x, y| {
+                image.get_pixel_checked(x, y).ok_or_else(|| {
+                    anyhow::anyhow!("pixel ({x}, {y}) is outside the rendered image")
+                })
+            };
+            let before_blur = image_pixel(28, 4)?;
+            let blurred = image_pixel(28, 32)?;
+            let expected_alpha = (alpha * 255.).round() as u8;
+            assert_eq!(before_blur.0[0], 0);
+            assert!(blurred.0[0] > 10 && blurred.0[0] < expected_alpha);
+            assert!(blurred.0[3].abs_diff(expected_alpha) <= 1);
+            assert_eq!(image_pixel(58, 58)?.0, [255, 0, 0, 255]);
         }
         Ok(())
     }

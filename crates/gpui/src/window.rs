@@ -13205,7 +13205,7 @@ mod inspector_tests {
             window.invalidator.set_phase(DrawPhase::Paint);
             let bounds = Bounds::new(point(px(10.), px(10.)), size(px(100.), px(60.)));
             let drop_shadow = BoxShadow {
-                color: hsla(0., 0., 0., 0.4),
+                color: crate::hsla(0., 0., 0., 0.4),
                 offset: point(px(0.), px(4.)),
                 blur_radius: px(12.),
                 spread_radius: px(0.),

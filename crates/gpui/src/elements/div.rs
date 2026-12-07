@@ -6161,4 +6161,88 @@ mod tests {
         cx.simulate_mouse_move(point(px(40.), px(40.)), None, Default::default());
         assert_eq!(background(&mut cx), crate::rgb(0x111111).into());
     }
+
+    struct ScrollingView(ScrollHandle);
+
+    impl Render for ScrollingView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("scrolling")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.0)
+                .child(div().w_full().h(px(1000.)))
+        }
+    }
+
+    fn draw_scrolling_view(cx: &mut crate::VisualTestContext, handle: &ScrollHandle) {
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| ScrollingView(handle.clone())).into_any_element()
+        });
+    }
+
+    fn wheel_down(cx: &mut crate::VisualTestContext) {
+        cx.simulate_event(crate::ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+    }
+
+    #[gpui::test]
+    fn a_wheel_line_is_carried_to_its_destination_over_several_frames(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_smooth_wheel_scrolling(true));
+
+        let handle = ScrollHandle::new();
+        draw_scrolling_view(cx, &handle);
+        wheel_down(cx);
+
+        // The detent has been accepted but none of it has been applied yet,
+        // which is the whole difference from the unanimated path below.
+        assert_eq!(handle.offset().y, px(0.));
+
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        draw_scrolling_view(cx, &handle);
+        let partway = handle.offset().y;
+        assert!(partway < px(0.));
+
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        draw_scrolling_view(cx, &handle);
+        let arrived = handle.offset().y;
+        assert!(arrived < partway);
+
+        // Nothing is left in flight, so a quiet window stops being repainted.
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        draw_scrolling_view(cx, &handle);
+        assert_eq!(handle.offset().y, arrived);
+    }
+
+    #[gpui::test]
+    fn a_wheel_line_lands_at_once_when_the_animation_is_off(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let handle = ScrollHandle::new();
+        draw_scrolling_view(cx, &handle);
+        wheel_down(cx);
+
+        assert!(handle.offset().y < px(0.));
+    }
+
+    #[gpui::test]
+    fn a_programmatic_scroll_overrules_the_animation(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_smooth_wheel_scrolling(true));
+
+        let handle = ScrollHandle::new();
+        draw_scrolling_view(cx, &handle);
+        wheel_down(cx);
+        handle.set_offset(point(px(0.), px(-400.)));
+
+        // The wheel motion would have eased back towards its own destination
+        // and dragged the view off the position that was just set.
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        draw_scrolling_view(cx, &handle);
+        assert_eq!(handle.offset().y, px(-400.));
+    }
 }
