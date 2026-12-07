@@ -21,6 +21,8 @@ pub extern crate subsecond;
 extern crate self as gpui;
 
 pub mod colors;
+/// Per-second frame pacing digest, emitted at info level while enabled.
+pub mod frame_stats;
 pub mod prelude;
 pub mod profiler;
 

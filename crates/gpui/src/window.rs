@@ -25,7 +25,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    WindowVisibility, frame_stats, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -2205,6 +2205,7 @@ impl Window {
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
+                frame_stats::record_request_serviced();
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -2316,6 +2317,7 @@ impl Window {
                     // The demand is still unserved; platforms that stop
                     // requesting frames for idle windows need a wakeup to retry.
                     invalidator.wake_platform();
+                    frame_stats::record_throttled();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_frame_skipped(
                         window_id,
@@ -4199,6 +4201,11 @@ impl Window {
         let frame_dirty = self.invalidator.take_frame_dirty();
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_draw();
+        let draw_started_at = frame_stats::start_timer();
+        // `refreshing` is cleared before the draw ends, so read it up front.
+        if self.refreshing {
+            frame_stats::record_refresh();
+        }
 
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
@@ -4260,6 +4267,7 @@ impl Window {
                 );
             }
         }
+        let redrawn_views = self.dirty_views.len();
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
@@ -4357,6 +4365,9 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        if let Some(draw_started_at) = draw_started_at {
+            frame_stats::record_draw(draw_started_at.elapsed(), redrawn_views);
+        }
 
         #[cfg(feature = "profiler")]
         {
@@ -4399,7 +4410,22 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        let stats_present_start = frame_stats::start_timer();
         self.platform_window.draw(&self.rendered_frame.scene);
+        if let Some(stats_present_start) = stats_present_start {
+            let scene = &self.rendered_frame.scene;
+            frame_stats::record_present(
+                stats_present_start.elapsed(),
+                scene.quads.len()
+                    + scene.shadows.len()
+                    + scene.paths.len()
+                    + scene.underlines.len()
+                    + scene.monochrome_sprites.len()
+                    + scene.subpixel_sprites.len()
+                    + scene.polychrome_sprites.len()
+                    + scene.surfaces.len(),
+            );
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

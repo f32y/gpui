@@ -23,7 +23,10 @@ use windows::Win32::{
 use crate::{HWND, SafeHwnd, WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD};
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, TimerResolutionGuard,
+    frame_stats,
 };
+
+const SLOW_MAIN_THREAD_TASK: Duration = Duration::from_millis(5);
 
 pub(crate) struct WindowsDispatcher {
     pub(crate) wake_posted: AtomicBool,
@@ -85,6 +88,25 @@ impl WindowsDispatcher {
                 };
                 SetThreadpoolTimer(timer, Some(&due_time), 0, None);
             }
+        }
+    }
+
+    /// Runs a runnable on the main thread, reporting slow tasks while frame
+    /// statistics are enabled.
+    pub(crate) fn execute_runnable_on_main(runnable: RunnableVariant) {
+        let Some(started_at) = frame_stats::start_timer() else {
+            Self::execute_runnable(runnable);
+            return;
+        };
+        let location = runnable.metadata().location;
+        Self::execute_runnable(runnable);
+        let elapsed = started_at.elapsed();
+        frame_stats::record_main_thread_task(elapsed);
+        if elapsed >= SLOW_MAIN_THREAD_TASK {
+            log::info!(
+                "slow main-thread task: {:.2}ms at {location}",
+                elapsed.as_secs_f64() * 1000.0
+            );
         }
     }
 

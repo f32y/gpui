@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{cell::Cell, rc::Rc, sync::atomic::Ordering, time::Duration};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -31,6 +31,7 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED 
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+const SLOW_WINDOW_MESSAGE: Duration = Duration::from_millis(5);
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -86,6 +87,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let started_at = frame_stats::start_timer();
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -166,6 +168,18 @@ impl WindowsWindowInner {
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
+        if let Some(started_at) = started_at
+            && !matches!(msg, WM_PAINT | WM_GPUI_FORCE_UPDATE_WINDOW)
+        {
+            let elapsed = started_at.elapsed();
+            frame_stats::record_window_message(elapsed);
+            if elapsed >= SLOW_WINDOW_MESSAGE {
+                log::info!(
+                    "slow window message: {:.2}ms handling 0x{msg:04X}",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -302,7 +316,7 @@ impl WindowsWindowInner {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             let mut runnables = self.main_receiver.clone().try_iter();
             while let Some(Ok(runnable)) = runnables.next() {
-                WindowsDispatcher::execute_runnable(runnable);
+                WindowsDispatcher::execute_runnable_on_main(runnable);
             }
             self.handle_paint_msg(handle)
         } else {
