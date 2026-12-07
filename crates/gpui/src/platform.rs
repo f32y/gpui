@@ -1343,6 +1343,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
+    fn set_appearance_override(&self, _appearance: Option<WindowAppearance>) {}
     /// Applies the background, using a supported substitute when needed. Errors
     /// mean the window could not establish a usable rendering surface.
     fn set_background_appearance(
@@ -1350,6 +1351,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         background_appearance: WindowBackgroundAppearance,
     ) -> anyhow::Result<()>;
     fn minimize(&self);
+    /// Take the window off the screen without tearing it down, for a close
+    /// whose teardown is slower than the user should have to watch. The
+    /// default does nothing, so a platform that has not implemented it simply
+    /// keeps the window up until it is dropped.
+    fn hide(&self) {}
     /// Place a flyout at `bounds` and show it without giving it focus.
     ///
     /// `bounds` is in physical pixels. The flyout window is reused across
@@ -1363,12 +1369,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn show_flyout(&self, _bounds: Bounds<DevicePixels>) {}
     /// Take a flyout back off the screen, in order with [`Self::show_flyout`].
     ///
-    /// Separate from hiding directly because the two have to be sequenced
-    /// against each other. Dismissing one menu and opening another happens
-    /// within a single event — it is what a right click on top of an open menu
-    /// is — and if the hide arrives after the show, the new menu appears and
-    /// vanishes again.
-    fn hide_flyout(&self) {}
+    /// Separate from [`Self::hide`] because the two have to be sequenced against
+    /// each other. Dismissing one menu and opening another happens within a
+    /// single event — it is what a right click on top of an open menu is — and if
+    /// the hide arrives after the show, the new menu appears and vanishes again.
+    fn hide_flyout(&self) {
+        self.hide();
+    }
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
@@ -2917,6 +2924,10 @@ pub struct WindowOptions {
     /// The appearance of the window background.
     pub window_background: WindowBackgroundAppearance,
 
+    /// An application-selected appearance. `None` follows the system setting.
+    /// Currently supported on Windows.
+    pub window_appearance_override: Option<WindowAppearance>,
+
     /// Application identifier of the window. Can by used by desktop environments to group applications together.
     pub app_id: Option<String>,
 
@@ -2935,6 +2946,16 @@ pub struct WindowOptions {
 
     /// Whether to render the window using the Display P3 color space on macOS.
     pub use_display_p3: bool,
+
+    /// Whether this window keeps the application running while it is open.
+    ///
+    /// A window the application opens for itself rather than because the user
+    /// asked for one — a prewarmed menu host, an offscreen surface kept alive
+    /// so it does not have to be rebuilt — should set this to `false`. Such a
+    /// window is never closed, so under [`crate::QuitMode::LastWindowClosed`] it would
+    /// otherwise keep the process running with nothing left on screen once the
+    /// user closes the last window they opened.
+    pub keeps_app_alive: bool,
 }
 
 /// The variables that can be configured when creating a new window
@@ -2997,6 +3018,8 @@ pub struct WindowParams {
     pub app_id: Option<String>,
 
     pub window_min_size: Option<Size<Pixels>>,
+
+    pub window_appearance_override: Option<WindowAppearance>,
 
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
@@ -3062,12 +3085,14 @@ impl Default for WindowOptions {
             is_minimizable: true,
             display_id: None,
             window_background: WindowBackgroundAppearance::default(),
+            window_appearance_override: None,
             icon: None,
             app_id: None,
             window_min_size: None,
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,
+            keeps_app_alive: true,
         }
     }
 }

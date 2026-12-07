@@ -2056,6 +2056,7 @@ impl Window {
             is_minimizable,
             display_id,
             window_background,
+            window_appearance_override,
             app_id,
             window_min_size,
             window_decorations,
@@ -2068,6 +2069,11 @@ impl Window {
             tabbing_identifier,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             use_display_p3,
+            // Read by `App::open_window`, which records it against the window
+            // id: the app has to answer "is any window still keeping us alive?"
+            // while a window is checked out of `App::windows` for an update,
+            // and at that point the `Window` itself is unreachable.
+            keeps_app_alive: _,
         } = options;
 
         let initial_window_title = titlebar
@@ -2107,6 +2113,7 @@ impl Window {
                 show,
                 display_id,
                 window_min_size,
+                window_appearance_override,
                 app_id: app_id.clone(),
                 icon,
                 #[cfg(target_os = "macos")]
@@ -3887,6 +3894,20 @@ impl Window {
     /// The background actually in use, including any platform fallback.
     pub fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.platform_window.background_appearance()
+    }
+
+    /// Overrides the system-selected appearance for this window.
+    /// Passing `None` restores system appearance tracking where supported.
+    pub fn set_appearance_override(&mut self, appearance: Option<WindowAppearance>, cx: &mut App) {
+        self.platform_window.set_appearance_override(appearance);
+        if self.appearance != self.platform_window.appearance() {
+            self.appearance_changed(cx);
+        }
+    }
+
+    /// Take this window off the screen without closing it.
+    pub fn hide(&self) {
+        self.platform_window.hide();
     }
 
     /// Place this flyout at `bounds`, in physical pixels, and show it without
@@ -8282,6 +8303,14 @@ impl Window {
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();
+    }
+
+    /// Take this window off the screen while leaving it alive. A window being
+    /// closed is torn down synchronously once the update returns, and that
+    /// teardown can take long enough to watch; hiding first separates when the
+    /// window goes away from how long its contents take to release.
+    pub fn hide_window(&self) {
+        self.platform_window.hide();
     }
 
     /// Toggle full screen status on the current window at the platform level.

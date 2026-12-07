@@ -52,6 +52,7 @@ pub struct WindowsWindowState {
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
+    pub appearance_override: Cell<Option<WindowAppearance>>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -131,6 +132,7 @@ impl WindowsWindowState {
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
+        appearance_override: Option<WindowAppearance>,
         draw_coordinator: Rc<DrawCoordinator>,
         frame_pump: Arc<FramePump>,
     ) -> Result<Self> {
@@ -177,6 +179,7 @@ impl WindowsWindowState {
             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
             border_offset,
             appearance: Cell::new(appearance),
+            appearance_override: Cell::new(appearance_override),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -296,6 +299,7 @@ impl WindowsWindowInner {
             context.display,
             context.min_size,
             context.appearance,
+            context.appearance_override,
             context.draw_coordinator.clone(),
             context.frame_pump.clone(),
         )?;
@@ -449,6 +453,7 @@ struct WindowCreateContext {
     platform_window_handle: HWND,
     platform: Weak<WindowsPlatformInner>,
     appearance: WindowAppearance,
+    appearance_override: Option<WindowAppearance>,
     windows_build_number: u32,
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
@@ -545,7 +550,9 @@ impl WindowsWindow {
         }
         .or_else(WindowsDisplay::primary_monitor)
         .context("failed to find any monitor")?;
-        let appearance = system_appearance().unwrap_or_default();
+        let system_appearance = system_appearance().unwrap_or_default();
+        let appearance_override = params.window_appearance_override;
+        let appearance = resolve_window_appearance(system_appearance, appearance_override);
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -564,6 +571,7 @@ impl WindowsWindow {
             platform_window_handle,
             platform,
             appearance,
+            appearance_override,
             windows_build_number,
             graphics,
             draw_coordinator,
@@ -1000,6 +1008,20 @@ impl PlatformWindow for WindowsWindow {
             .ok();
     }
 
+    fn set_appearance_override(&self, appearance_override: Option<WindowAppearance>) {
+        if self.state.appearance_override.get() == appearance_override {
+            return;
+        }
+
+        self.state.appearance_override.set(appearance_override);
+        let system_appearance = system_appearance()
+            .log_err()
+            .unwrap_or_else(|| self.state.appearance.get());
+        let appearance = resolve_window_appearance(system_appearance, appearance_override);
+        self.state.appearance.set(appearance);
+        configure_dwm_dark_mode(self.inner.hwnd, appearance);
+    }
+
     fn set_background_appearance(
         &self,
         background_appearance: WindowBackgroundAppearance,
@@ -1012,6 +1034,12 @@ impl PlatformWindow for WindowsWindow {
 
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
+    }
+
+    fn hide(&self) {
+        // Async so the caller is not held behind the compositor: this exists
+        // to return the UI thread to the teardown that follows it.
+        unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
     }
 
     fn hide_flyout(&self) {
@@ -1783,6 +1811,13 @@ fn apply_background_appearance(
     }
 }
 
+pub(crate) fn resolve_window_appearance(
+    system_appearance: WindowAppearance,
+    appearance_override: Option<WindowAppearance>,
+) -> WindowAppearance {
+    appearance_override.unwrap_or(system_appearance)
+}
+
 fn dwm_set_window_composition_attribute(
     hwnd: HWND,
     windows_build_number: u32,
@@ -1906,9 +1941,25 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
+    use super::{ClickState, resolve_window_appearance};
+    use gpui::{DevicePixels, MouseButton, WindowAppearance, point};
     use std::time::Duration;
+
+    #[test]
+    fn application_appearance_takes_precedence_over_the_system() {
+        assert_eq!(
+            resolve_window_appearance(WindowAppearance::Light, None),
+            WindowAppearance::Light
+        );
+        assert_eq!(
+            resolve_window_appearance(WindowAppearance::Light, Some(WindowAppearance::Dark)),
+            WindowAppearance::Dark
+        );
+        assert_eq!(
+            resolve_window_appearance(WindowAppearance::Dark, Some(WindowAppearance::Light)),
+            WindowAppearance::Light
+        );
+    }
 
     #[test]
     fn test_double_click_interval() {
