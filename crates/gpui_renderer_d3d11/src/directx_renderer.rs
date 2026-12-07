@@ -265,6 +265,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -3047,7 +3048,7 @@ mod tests {
     #[test]
     fn unavailable_backdrop_keeps_a_drawable_surface_after_reuse_and_recovery() -> Result<()> {
         let window = TestWindow::new()?;
-        let devices = DirectXDevices::new()?;
+        let devices = DirectXDevices::new(false)?;
         let mut renderer = new_test_renderer(window.0, &devices)?;
         renderer.composited_blur_available = false;
         for _ in 0..2 {
@@ -3068,7 +3069,7 @@ mod tests {
                 continue;
             }
             let window = TestWindow::new()?;
-            let devices = DirectXDevices::new()?;
+            let devices = DirectXDevices::new(false)?;
             let mut renderer = new_test_renderer(window.0, &devices)?;
             renderer.composited_blur_available = true;
             BACKDROP_FAILURE.with(|failure| failure.set(Some(stage)));

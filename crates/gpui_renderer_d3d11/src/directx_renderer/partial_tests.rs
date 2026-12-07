@@ -20,7 +20,7 @@ use crate::directx_renderer::tests::{TestWindow, new_test_renderer};
 fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
     let window = TestWindow::new()?;
     let reference_window = TestWindow::new()?;
-    let devices = DirectXDevices::new()?;
+    let devices = DirectXDevices::new(true)?;
 
     let mut renderer = new_test_renderer(window.0, &devices)?;
     let mut reference = new_test_renderer(reference_window.0, &devices)?;
@@ -171,7 +171,7 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
 #[test]
 fn reused_atlas_identifiers_refresh_pixels_without_scene_changes() -> Result<()> {
     let window = TestWindow::new()?;
-    let devices = DirectXDevices::new()?;
+    let devices = DirectXDevices::new(true)?;
 
     let mut renderer = new_test_renderer(window.0, &devices)?;
 

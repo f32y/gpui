@@ -41,9 +41,10 @@ pub struct D3D11Session {
 
 impl D3D11Session {
     /// Creates the device set shared by the windows of a platform instance.
-    pub fn new(disable_direct_composition: bool) -> Result<Self> {
+    pub fn new(disable_direct_composition: bool, prioritize_integrated_gpu: bool) -> Result<Self> {
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices: DirectXDevices::new(prioritize_integrated_gpu)
+                .context("Creating DirectX devices")?,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
@@ -103,7 +104,7 @@ impl D3D11Session {
             // Recreating the device too soon after loss can leave windows blank.
             std::thread::sleep(Duration::from_millis(350));
             graphics.devices = try_to_recover_from_device_lost(|| {
-                DirectXDevices::new()
+                DirectXDevices::new(graphics.devices.prioritize_integrated_gpu)
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
             log::info!("DirectX devices successfully recreated.");

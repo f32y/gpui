@@ -18,7 +18,10 @@ mod unavailable {
     pub(crate) enum GraphicsSession {}
 
     impl GraphicsSession {
-        pub(crate) fn new(_disable_direct_composition: bool) -> Result<Self> {
+        pub(crate) fn new(
+            _disable_direct_composition: bool,
+            _prioritize_integrated_gpu: bool,
+        ) -> Result<Self> {
             anyhow::bail!(crate::graphics::WINDOWING_REQUIRES_D3D11)
         }
 

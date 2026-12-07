@@ -1,7 +1,10 @@
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsStr, OsString},
-    os::windows::ffi::{OsStrExt as _, OsStringExt as _},
+    os::windows::{
+        ffi::{OsStrExt as _, OsStringExt as _},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -27,7 +30,11 @@ use windows::{
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+            Threading::{
+                GetCurrentThread, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                THREAD_PRIORITY_NORMAL,
+            },
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -61,6 +68,9 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    vsync_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
+    prioritize_ui_threads: Cell<bool>,
+    prioritize_integrated_gpu: bool,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -69,6 +79,7 @@ pub struct WindowsPlatform {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     drop_target_helper: Option<IDropTargetHelper>,
+    file_drop_description: RefCell<Option<String>>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -186,6 +197,14 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        Self::new_with_gpu_preference(headless, false)
+    }
+
+    /// Set the GPU preference before any graphics devices are created.
+    pub fn new_with_gpu_preference(
+        headless: bool,
+        prioritize_integrated_gpu: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
@@ -284,6 +303,9 @@ impl WindowsPlatform {
             frame_pump,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            vsync_thread: RefCell::new(None),
+            prioritize_ui_threads: Cell::new(false),
+            prioritize_integrated_gpu,
             headless,
             icon,
             background_executor,
@@ -295,9 +317,26 @@ impl WindowsPlatform {
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
+            file_drop_description: RefCell::new(None),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
         })
+    }
+
+    /// Raise (`true`) or restore (`false`) the priority of the UI-critical
+    /// threads: the calling thread — this must be called on the main (UI)
+    /// thread — and the `VSyncProvider` frame-pacing thread. The choice
+    /// sticks, so a vsync thread spawned later starts at the right priority.
+    pub fn set_ui_thread_priority(&self, above_normal: bool) {
+        self.prioritize_ui_threads.set(above_normal);
+        set_thread_priority(unsafe { GetCurrentThread() }, above_normal);
+        if let Some(thread) = self.vsync_thread.borrow().as_ref() {
+            set_thread_priority(HANDLE(thread.as_raw_handle()), above_normal);
+        }
+    }
+
+    pub fn set_file_drop_description(&self, description: impl Into<String>) {
+        *self.file_drop_description.borrow_mut() = Some(description.into());
     }
 
     pub(crate) fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
@@ -331,6 +370,7 @@ impl WindowsPlatform {
                 .drop_target_helper
                 .clone()
                 .context("Windows drag-and-drop helper is unavailable")?,
+            file_drop_description: self.file_drop_description.borrow().clone(),
             validation_number: self.inner.validation_number,
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
@@ -431,7 +471,10 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        let graphics = GraphicsSession::new(
+            self.disable_direct_composition,
+            self.prioritize_integrated_gpu,
+        )?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
@@ -469,6 +512,7 @@ impl WindowsPlatform {
             stop.store(true, Ordering::Release);
             self.frame_pump.wake();
         }
+        self.vsync_thread.borrow_mut().take();
         self.inner.state.graphics.borrow_mut().take();
     }
 
@@ -483,7 +527,7 @@ impl WindowsPlatform {
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let frame_pump = self.frame_pump.clone();
 
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
@@ -556,6 +600,22 @@ impl WindowsPlatform {
                 }
             })
             .unwrap();
+        if self.prioritize_ui_threads.get() {
+            set_thread_priority(HANDLE(thread.as_raw_handle()), true);
+        }
+        *self.vsync_thread.borrow_mut() = Some(thread);
+    }
+}
+
+/// Set one thread's priority to above-normal or back to normal.
+fn set_thread_priority(thread: HANDLE, above_normal: bool) {
+    let priority = if above_normal {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
+    unsafe {
+        SetThreadPriority(thread, priority).log_err();
     }
 }
 
@@ -1573,6 +1633,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) drop_target_helper: IDropTargetHelper,
+    pub(crate) file_drop_description: Option<String>,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
