@@ -44,6 +44,7 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    reuse_version: u64,
 }
 
 struct DirectXAtlasTexture {
@@ -66,12 +67,17 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            reuse_version: 0,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
             state: Mutex::new(state),
             glyphs_invalidated,
         }
+    }
+
+    pub(crate) fn reuse_version(&self) -> u64 {
+        self.state.lock().backend.reuse_version
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -149,6 +155,9 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        // A freed texture slot can later use the same tile identifiers for
+        // different pixels. Scene comparisons must then discard old snapshots.
+        self.reuse_version = self.reuse_version.wrapping_add(1);
         let id = tile.texture_id;
 
         let textures = match id.kind {

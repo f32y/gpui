@@ -1,3 +1,7 @@
+mod damage;
+#[cfg(test)]
+mod partial_tests;
+
 use std::{
     ops::Range,
     slice,
@@ -9,10 +13,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, frame_stats, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad,
+    ScaledPixels, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    frame_stats, point, quad_depth, quad_depth_scale, size,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -23,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND, RECT, S_OK},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -35,15 +39,17 @@ use windows::{
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+                D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_FILL_SOLID,
                 D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
                 D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
                 D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
                 ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -54,9 +60,9 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+                DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
                 IDXGIDevice, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
             },
@@ -69,6 +75,7 @@ use windows::{
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use crate::directx_renderer::damage::{FrameDamage, SceneDamage, select_primitives};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -119,6 +126,10 @@ pub struct D3D11Renderer {
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
+    damage: SceneDamage,
+    partial_scene: Scene,
+    atlas_reuse_version: u64,
+    last_background_appearance: Option<WindowBackgroundAppearance>,
 
     width: u32,
     height: u32,
@@ -138,6 +149,9 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
+    supports_clear_view: bool,
+    rasterizer_state: ID3D11RasterizerState,
+    scissor_rasterizer_state: ID3D11RasterizerState,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -217,7 +231,24 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
-        let device_context1 = device_context.cast().ok();
+        let device_context1: Option<ID3D11DeviceContext1> = device_context.cast().ok();
+        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+        // SAFETY: The output points to the initialized options structure and
+        // its size matches the selected feature query.
+        let supports_clear_view = device_context1.is_some()
+            && unsafe {
+                device.CheckFeatureSupport(
+                    D3D11_FEATURE_D3D11_OPTIONS,
+                    &mut options as *mut _ as _,
+                    std::mem::size_of_val(&options) as u32,
+                )
+            }
+            .is_ok()
+            && options.ClearView.as_bool();
+        let rasterizer_state = create_rasterizer_state(device, false)?;
+        let scissor_rasterizer_state = create_rasterizer_state(device, true)?;
+        // SAFETY: The state was created on the same device as this context.
+        unsafe { device_context.RSSetState(&rasterizer_state) };
 
         Ok(Self {
             adapter: adapter.clone(),
@@ -225,6 +256,9 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             device_context1,
+            supports_clear_view,
+            rasterizer_state,
+            scissor_rasterizer_state,
             dxgi_device,
             annotation,
         })
@@ -296,6 +330,10 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            damage: SceneDamage::new(BUFFER_COUNT),
+            partial_scene: Scene::default(),
+            atlas_reuse_version: 0,
+            last_background_appearance: None,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -337,13 +375,10 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32, region: Option<RECT>) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device_context = &devices.device_context;
         let FontRenderingParams {
             gamma_ratios,
             grayscale_enhanced_contrast,
@@ -363,14 +398,25 @@ impl D3D11Renderer {
                 _pad: [0; 2],
             }],
         )?;
+        let view = resources
+            .render_target_view
+            .as_ref()
+            .context("missing render target view")?;
+        // SAFETY: The view and states use this context's device. The optional
+        // rectangle was clamped to the render target and is nonempty.
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
+            if let Some(region) = region {
+                devices
+                    .device_context1
                     .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+                    .context("partial clears unavailable")?
+                    .ClearView(view, clear_color, Some(slice::from_ref(&region)));
+                device_context.RSSetState(&devices.scissor_rasterizer_state);
+                device_context.RSSetScissorRects(Some(slice::from_ref(&region)));
+            } else {
+                device_context.ClearRenderTargetView(view, clear_color);
+                device_context.RSSetState(&devices.rasterizer_state);
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -403,7 +449,18 @@ impl D3D11Renderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self, damage: Option<RECT>) -> Result<()> {
+        let dirty_rects = damage.as_slice();
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: dirty_rects.len() as u32,
+            pDirtyRects: if dirty_rects.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                dirty_rects.as_ptr() as *mut RECT
+            },
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut(),
+        };
         let swap_chain = self
             .resources
             .as_ref()
@@ -411,8 +468,30 @@ impl D3D11Renderer {
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
-        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        let result = unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
+        // An occluded presentation may not rotate buffers. Reinitialize them
+        // before using damage history after presentation resumes.
+        if result != S_OK {
+            self.damage.invalidate();
+        }
         result.ok().context("Presenting swap chain failed")
+    }
+
+    /// Convert a logical-scaled damage rect to a back-buffer `RECT`, clamped
+    /// to the swapchain extent. Returns `None` for empty/off-buffer rects.
+    fn clamp_damage_rect(&self, rect: &Bounds<ScaledPixels>) -> Option<RECT> {
+        let left = (rect.origin.x.0.floor() as i32).clamp(0, self.width as i32);
+        let top = (rect.origin.y.0.floor() as i32).clamp(0, self.height as i32);
+        let right =
+            ((rect.origin.x.0 + rect.size.width.0).ceil() as i32).clamp(0, self.width as i32);
+        let bottom =
+            ((rect.origin.y.0 + rect.size.height.0).ceil() as i32).clamp(0, self.height as i32);
+        (right > left && bottom > top).then_some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -474,6 +553,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.damage.invalidate();
         self.skip_draws = true;
         Ok(())
     }
@@ -503,8 +583,61 @@ impl D3D11Renderer {
                 frame_stats::record_gpu_wait(start.elapsed());
             }
         }
-        self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        let result = self
+            .render_frame(scene, background_appearance)
+            .and_then(|region| self.present(region));
+        if let Err(error) = result {
+            self.damage.invalidate();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<Option<RECT>> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let atlas_reuse_version = self.atlas.reuse_version();
+        if !devices.supports_clear_view
+            || self.atlas_reuse_version != atlas_reuse_version
+            || self.last_background_appearance != Some(background_appearance)
+        {
+            self.damage.invalidate();
+        }
+        self.atlas_reuse_version = atlas_reuse_version;
+        self.last_background_appearance = Some(background_appearance);
+        let viewport = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(
+                ScaledPixels(self.width as f32),
+                ScaledPixels(self.height as f32),
+            ),
+        };
+        let clear = clear_color(background_appearance);
+        match self.damage.update(scene, None, viewport) {
+            FrameDamage::Full => {
+                self.render_region(scene, clear, None)?;
+                Ok(None)
+            }
+            FrameDamage::Region(bounds) => {
+                let region = self
+                    .clamp_damage_rect(&bounds)
+                    .context("empty partial draw region")?;
+                let mut partial_scene = std::mem::take(&mut self.partial_scene);
+                select_primitives(scene, bounds, &mut partial_scene);
+                let result = self.render_region(&partial_scene, clear, Some(region));
+                self.partial_scene = partial_scene;
+                // SAFETY: Restore the shared context before glyph rasterization,
+                // whose render targets have different dimensions and no scissor.
+                let devices = self.devices.as_ref().context("devices missing")?;
+                unsafe { devices.device_context.RSSetState(&devices.rasterizer_state) };
+                result?;
+                Ok(Some(region))
+            }
+            FrameDamage::None => Ok(None),
+        }
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -513,8 +646,17 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        self.render_region(scene, clear_color, None)
+    }
+
+    fn render_region(
+        &mut self,
+        scene: &Scene,
+        clear_color: [f32; 4],
+        region: Option<RECT>,
+    ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(&clear_color, depth_scale, region)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -601,7 +743,7 @@ impl D3D11Renderer {
     /// goes through MetalRenderer; this is the Windows analogue). Draws into
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
     /// texture, maps it, and converts BGRA to RGBA.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(
         &mut self,
         scene: &Scene,
@@ -614,6 +756,7 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
+        self.damage.invalidate();
         self.render(scene, clear_color(background_appearance))?;
         self.read_render_target()
     }
@@ -731,6 +874,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.damage.invalidate();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1107,7 +1251,6 @@ impl DirectXResources {
             depth_stencil_view,
             viewport,
         ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
@@ -1778,7 +1921,10 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(
+    device: &ID3D11Device,
+    scissor_enabled: bool,
+) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1787,17 +1933,17 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor_enabled.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
+    // SAFETY: The descriptor is fully initialized and the device owns the state.
     let rasterizer_state = unsafe {
         let mut state = None;
         device.CreateRasterizerState(&desc, Some(&mut state))?;
         state.unwrap()
     };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    Ok(rasterizer_state)
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
