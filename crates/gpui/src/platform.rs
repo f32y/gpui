@@ -3169,6 +3169,18 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// File type filters to show when selecting files. Extensions may be written
+    /// as `exe`, `.exe`, or `*.exe`.
+    pub file_types: Vec<FileDialogFilter>,
+}
+
+/// One file type filter for a platform open-file dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDialogFilter {
+    /// Human-readable filter name shown in the dialog.
+    pub name: SharedString,
+    /// File extensions included in this filter.
+    pub extensions: Vec<SharedString>,
 }
 
 /// What kind of prompt styling to show

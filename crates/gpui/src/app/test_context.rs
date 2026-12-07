@@ -1325,7 +1325,7 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        PathPromptOptions, SystemNotification, SystemNotificationAction,
+        FileDialogFilter, PathPromptOptions, SystemNotification, SystemNotificationAction,
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::RefCell;
@@ -1561,6 +1561,7 @@ mod tests {
                 directories: true,
                 multiple: true,
                 prompt: None,
+                file_types: Vec::new(),
             })
         });
         assert!(cx.did_prompt_for_paths());
@@ -1587,6 +1588,7 @@ mod tests {
                 directories: false,
                 multiple: false,
                 prompt: None,
+                file_types: Vec::new(),
             })
         });
 
@@ -1594,5 +1596,31 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    async fn test_path_prompt_preserves_file_type_filters(cx: &mut TestAppContext) {
+        let receiver = cx.update(|cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+                file_types: vec![FileDialogFilter {
+                    name: "Executables".into(),
+                    extensions: vec!["exe".into()],
+                }],
+            })
+        });
+
+        cx.simulate_path_prompt_response(|options| {
+            assert_eq!(options.file_types.len(), 1);
+            assert_eq!(options.file_types[0].name, "Executables");
+            assert_eq!(options.file_types[0].extensions, vec!["exe"]);
+            Some(vec![PathBuf::from("pwsh.exe")])
+        });
+
+        let response = receiver.await.unwrap().unwrap();
+        assert_eq!(response, Some(vec![PathBuf::from("pwsh.exe")]));
     }
 }

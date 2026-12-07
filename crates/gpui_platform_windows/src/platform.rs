@@ -1654,6 +1654,12 @@ fn file_open_dialog(
             folder_dialog.SetOkButtonLabel(&HSTRING::from(prompt))?;
         }
 
+        let (_filter_names, _filter_patterns, filter_specs) =
+            file_dialog_filter_specs(&options.file_types);
+        if options.files && !filter_specs.is_empty() {
+            folder_dialog.SetFileTypes(&filter_specs)?;
+        }
+
         if let Err(error) = folder_dialog.Show(window) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);
@@ -1676,6 +1682,49 @@ fn file_open_dialog(
     }
 
     Ok(Some(paths))
+}
+
+fn file_dialog_filter_specs(
+    filters: &[FileDialogFilter],
+) -> (Vec<HSTRING>, Vec<HSTRING>, Vec<Common::COMDLG_FILTERSPEC>) {
+    let mut names = Vec::with_capacity(filters.len());
+    let mut patterns = Vec::with_capacity(filters.len());
+
+    for filter in filters {
+        if filter.extensions.is_empty() {
+            continue;
+        }
+
+        let name: &str = &filter.name;
+        names.push(HSTRING::from(name));
+        patterns.push(HSTRING::from(
+            filter
+                .extensions
+                .iter()
+                .map(|extension| file_dialog_extension_pattern(extension))
+                .join(";"),
+        ));
+    }
+
+    let specs = names
+        .iter()
+        .zip(patterns.iter())
+        .map(|(name, pattern)| Common::COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        })
+        .collect();
+
+    (names, patterns, specs)
+}
+
+fn file_dialog_extension_pattern(extension: &str) -> String {
+    let extension = extension.trim();
+    if extension.contains('*') {
+        extension.to_string()
+    } else {
+        format!("*.{}", extension.trim_start_matches('.'))
+    }
 }
 
 fn file_save_dialog(
