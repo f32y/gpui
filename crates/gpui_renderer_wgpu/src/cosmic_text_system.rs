@@ -502,7 +502,12 @@ impl CosmicTextSystemState {
                 Ok((bitmap_size, image.data))
             }
             swash::scale::image::Content::Mask => {
-                if params.subpixel_rendering {
+                if params.aliased && !params.is_emoji {
+                    for alpha in &mut image.data {
+                        *alpha = if *alpha >= 128 { 255 } else { 0 };
+                    }
+                    Ok((bitmap_size, image.data))
+                } else if params.subpixel_rendering {
                     // We must always return RGBA data when subpixel rendering is requested.
                     let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
                     Ok((bitmap_size, expanded))
@@ -1282,6 +1287,7 @@ mod tests {
                 scale_factor: 1.0,
                 is_emoji: true,
                 subpixel_rendering: false,
+                aliased: false,
                 dilation: 0,
             })
         };

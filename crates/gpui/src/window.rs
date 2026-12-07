@@ -6231,19 +6231,34 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let rendering_mode = self.resolved_text_rendering_mode(font_id, font_size);
+        let aliased = rendering_mode == TextRenderingMode::Aliased;
+        let subpixel_rendering = rendering_mode == TextRenderingMode::Subpixel;
+
+        let (subpixel_variant, integer_origin) = if aliased {
+            (
+                Point::default(),
+                glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0))),
+            )
+        } else {
+            let quantized_origin = Point::new(
+                round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+                    / SUBPIXEL_VARIANTS_X as f32,
+                round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+                    / SUBPIXEL_VARIANTS_Y as f32,
+            );
+            let subpixel_variant = Point::new(
+                (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
+                (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            );
+            let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
+            (subpixel_variant, integer_origin)
+        };
+        let dilation = if aliased {
+            0
+        } else {
+            self.text_system().glyph_dilation_for_color(color)
+        };
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -6252,6 +6267,7 @@ impl Window {
             scale_factor,
             is_emoji: false,
             subpixel_rendering,
+            aliased,
             dilation,
         };
 
@@ -6296,25 +6312,41 @@ impl Window {
         Ok(())
     }
 
-    fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
+    fn resolved_text_rendering_mode(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+    ) -> TextRenderingMode {
+        let requested = self.text_rendering_mode.get();
+        if requested == TextRenderingMode::Aliased {
+            return TextRenderingMode::Aliased;
+        }
+        if requested == TextRenderingMode::Grayscale {
+            return TextRenderingMode::Grayscale;
+        }
+
         // Checked first because it's cheap, while some platforms lock the window to read its
         // background appearance, and this runs for every glyph.
         if !self.platform_window.is_subpixel_rendering_supported() {
-            return false;
+            return TextRenderingMode::Grayscale;
         }
 
         if self.platform_window.background_appearance() != WindowBackgroundAppearance::Opaque {
-            return false;
+            return TextRenderingMode::Grayscale;
         }
 
-        let mode = match self.text_rendering_mode.get() {
+        let mode = match requested {
             TextRenderingMode::PlatformDefault => self
                 .text_system()
                 .recommended_rendering_mode(font_id, font_size),
             mode => mode,
         };
 
-        mode == TextRenderingMode::Subpixel
+        if mode == TextRenderingMode::Subpixel {
+            TextRenderingMode::Subpixel
+        } else {
+            TextRenderingMode::Grayscale
+        }
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -6345,6 +6377,7 @@ impl Window {
             scale_factor,
             is_emoji: true,
             subpixel_rendering: false,
+            aliased: false,
             dilation: 0,
         };
 
@@ -10431,6 +10464,7 @@ mod tests {
             scale_factor: 2.0,
             is_emoji: false,
             subpixel_rendering: false,
+            aliased: false,
             dilation: 0,
         };
         let empty_glyph = RenderGlyphParams {
@@ -12765,6 +12799,7 @@ mod tests {
             scale_factor: initial_scale,
             is_emoji: false,
             subpixel_rendering: false,
+            aliased: false,
             dilation: 0,
         });
         let stale_svg = AtlasKey::Svg(RenderSvgParams {

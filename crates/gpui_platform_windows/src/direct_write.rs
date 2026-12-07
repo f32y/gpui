@@ -59,13 +59,26 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
             factory.CreateRenderingParams().unwrap().cast().unwrap();
         FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
-            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
+            grayscale_enhanced_contrast: clamp_enhanced_contrast(
+                params.GetGrayscaleEnhancedContrast(),
+            ),
             #[cfg(feature = "d3d11")]
-            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
+            subpixel_enhanced_contrast: clamp_enhanced_contrast(params.GetEnhancedContrast()),
             #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
     })
+}
+
+/// Bounds DirectWrite enhanced contrast to `[0.0, 1.0]`, matching Chromium/Skia.
+/// High `Avalon.Graphics` registry values (such as 3.0 or 4.0) amplify thin subpixel
+/// edges in `shaders.hlsl` into wide color halos.
+fn clamp_enhanced_contrast(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
 }
 
 #[derive(Debug)]
@@ -89,6 +102,7 @@ struct DirectWriteComponents {
     builder: IDWriteFontSetBuilder1,
     text_renderer: TextRendererWrapper,
     system_ui_font_name: SharedString,
+    default_font_fallback: Option<IDWriteFontFallback>,
     system_subpixel_rendering: bool,
 }
 
@@ -131,6 +145,19 @@ impl DirectWriteTextSystem {
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
+        let system_font_collection = unsafe {
+            let mut result = None;
+            factory.GetSystemFontCollection(false, &mut result, false)?;
+            result.context("Failed to get system font collection")?
+        };
+        let default_font_fallback = if !system_ui_font_name.eq_ignore_ascii_case("Segoe UI") {
+            let fallbacks = FontFallbacks::from_fonts(vec![system_ui_font_name.to_string()]);
+            DirectWriteState::generate_font_fallbacks(&fallbacks, &factory, &system_font_collection)
+                .log_err()
+                .flatten()
+        } else {
+            None
+        };
         let components = DirectWriteComponents {
             locale,
             factory,
@@ -138,15 +165,8 @@ impl DirectWriteTextSystem {
             builder,
             text_renderer,
             system_ui_font_name,
+            default_font_fallback,
             system_subpixel_rendering,
-        };
-
-        let system_font_collection = unsafe {
-            let mut result = None;
-            components
-                .factory
-                .GetSystemFontCollection(false, &mut result, false)?;
-            result.context("Failed to get system font collection")?
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
@@ -266,6 +286,7 @@ impl DirectWriteState {
                         &components.factory,
                         &this.system_font_collection,
                         &components.system_ui_font_name,
+                        components.default_font_fallback.as_ref(),
                     )
                 })?;
 
@@ -414,6 +435,7 @@ impl DirectWriteState {
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
         system_ui_font_name: &SharedString,
+        default_font_fallback: Option<&IDWriteFontFallback>,
     ) -> Option<FontInfo> {
         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
         let family = if family == SYSTEM_UI_FONT_NAME {
@@ -440,11 +462,20 @@ impl DirectWriteState {
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
-                        .log_err()
-                        .flatten()
-                });
+                let fallbacks = fallbacks
+                    .as_ref()
+                    .and_then(|fallbacks| {
+                        Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
+                            .log_err()
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        if family.as_str() != system_ui_font_name.as_str() {
+                            default_font_fallback.cloned()
+                        } else {
+                            None
+                        }
+                    });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
                     font_face,
@@ -744,6 +775,9 @@ impl DirectWriteState {
         &self,
         params: &RenderGlyphParams,
     ) -> Result<(DWRITE_RENDERING_MODE1, DWRITE_GRID_FIT_MODE)> {
+        if params.aliased && !params.is_emoji {
+            return Ok((DWRITE_RENDERING_MODE1_ALIASED, DWRITE_GRID_FIT_MODE_ENABLED));
+        }
         let font = &self.fonts[params.font_id.0];
         let mut rendering_mode = DWRITE_RENDERING_MODE1::default();
         let mut grid_fit_mode = DWRITE_GRID_FIT_MODE::default();
@@ -762,6 +796,9 @@ impl DirectWriteState {
             )?;
         }
         // We rasterize into bitmaps, which outline rendering can't produce.
+        // Preserve each font's own recommended rasterization mode (`NATURAL` for
+        // grid-fitted CJK fonts like Microsoft YaHei, `NATURAL_SYMMETRIC` for
+        // modern UI/variable fonts like Segoe UI Variable Text).
         let rendering_mode = match rendering_mode {
             DWRITE_RENDERING_MODE1_OUTLINE => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
             mode => mode,
@@ -775,7 +812,7 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
     ) -> Result<IDWriteGlyphRunAnalysis> {
         let (rendering_mode, grid_fit_mode) = self.rendering_mode(params)?;
-        let antialias_mode = if params.subpixel_rendering {
+        let antialias_mode = if params.subpixel_rendering && !params.aliased {
             DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE
         } else {
             DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE
@@ -2495,5 +2532,166 @@ mod tests {
         converter.reset("é");
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    #[test]
+    fn clamp_enhanced_contrast_bounds_registry_outliers() {
+        use super::{clamp_enhanced_contrast, system_font_rendering_params};
+
+        assert_eq!(clamp_enhanced_contrast(-1.0), 0.0);
+        assert_eq!(clamp_enhanced_contrast(0.5), 0.5);
+        assert_eq!(clamp_enhanced_contrast(1.0), 1.0);
+        assert_eq!(clamp_enhanced_contrast(4.0), 1.0);
+        assert_eq!(clamp_enhanced_contrast(f32::NAN), 0.5);
+
+        let params = system_font_rendering_params();
+        assert!((0.0..=1.0).contains(&params.grayscale_enhanced_contrast));
+        #[cfg(feature = "d3d11")]
+        assert!((0.0..=1.0).contains(&params.subpixel_enhanced_contrast));
+    }
+
+    #[test]
+    fn aliased_glyph_rasterizes_binary_alpha_and_cjk_fallback_prefers_yahei() -> Result<()> {
+        use super::{
+            DWRITE_RENDERING_MODE1_NATURAL, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+            FontFallbacks, FontRun, FontWeight, RenderGlyphParams, font, point,
+        };
+
+        let text_system = DirectWriteTextSystem::new()?;
+        let font_id = text_system.font_id(&font("Segoe UI"))?;
+        let glyph_id = text_system
+            .glyph_for_char(font_id, 'N')
+            .expect("Segoe UI should contain glyph for 'N'");
+
+        let aliased_params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: px(13.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.5,
+            is_emoji: false,
+            subpixel_rendering: false,
+            aliased: true,
+            dilation: 0,
+        };
+        let bounds = text_system.glyph_raster_bounds(&aliased_params)?;
+        let (_, bitmap) = text_system.rasterize_glyph(&aliased_params, bounds)?;
+        assert!(!bitmap.is_empty());
+        assert!(bitmap.iter().all(|&alpha| alpha == 0 || alpha == 255));
+
+        let aa_params = RenderGlyphParams {
+            aliased: false,
+            subpixel_rendering: true,
+            ..aliased_params
+        };
+        let (mode, _) = text_system.state.read().rendering_mode(&aa_params)?;
+        assert_eq!(mode, DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC);
+
+        let mut svt_font = font("Segoe UI Variable Text");
+        svt_font.fallbacks = Some(FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei".to_string(),
+        ]));
+        let svt_id = text_system.font_id(&svt_font)?;
+        let mut svt_bold = svt_font.clone();
+        svt_bold.weight = FontWeight::BOLD;
+        let svt_bold_id = text_system.font_id(&svt_bold)?;
+        let text = "我是 Google 开发的 Gemini 4 Neon 大语言模型。粗体中文🚀";
+        let prefix_len = "我是 Google 开发的 ".len();
+        let bold_latin_len = "Gemini 4 Neon".len();
+        let mid_len = " 大语言模型。".len();
+        let bold_cjk_len = "粗体中文🚀".len();
+        let layout = text_system.layout_line(
+            text,
+            px(14.0),
+            &[
+                FontRun {
+                    len: prefix_len,
+                    font_id: svt_id,
+                },
+                FontRun {
+                    len: bold_latin_len,
+                    font_id: svt_bold_id,
+                },
+                FontRun {
+                    len: mid_len,
+                    font_id: svt_id,
+                },
+                FontRun {
+                    len: bold_cjk_len,
+                    font_id: svt_bold_id,
+                },
+            ],
+        );
+        let state = text_system.state.read();
+        let run_families: Vec<String> = layout
+            .runs
+            .iter()
+            .map(|run| state.fonts[run.font_id.0].font_family_h.to_string())
+            .collect();
+        assert!(
+            run_families
+                .iter()
+                .any(|f| f == "Microsoft YaHei" || f == "微软雅黑"),
+            "CJK runs should resolve to Microsoft YaHei, got {run_families:?}"
+        );
+        assert!(
+            !run_families
+                .iter()
+                .any(|f| f == "Yu Gothic UI" || f == "Microsoft JhengHei UI"),
+            "CJK runs should not fall back to Japanese or Traditional Chinese fonts, got {run_families:?}"
+        );
+        assert!(
+            run_families.iter().any(|f| f.contains("Emoji")),
+            "Emoji should still fall back through system fallbacks, got {run_families:?}"
+        );
+        let yahei_run = layout
+            .runs
+            .iter()
+            .find(|run| {
+                let name = state.fonts[run.font_id.0].font_family_h.to_string();
+                name == "Microsoft YaHei" || name == "微软雅黑"
+            })
+            .expect("Microsoft YaHei run should exist");
+        let yahei_mode = state
+            .rendering_mode(&RenderGlyphParams {
+                font_id: yahei_run.font_id,
+                glyph_id: yahei_run.glyphs[0].id,
+                font_size: px(14.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.5,
+                is_emoji: false,
+                subpixel_rendering: true,
+                aliased: false,
+                dilation: 0,
+            })?
+            .0;
+        assert_eq!(yahei_mode, DWRITE_RENDERING_MODE1_NATURAL);
+        drop(state);
+
+        if text_system.components.default_font_fallback.is_some() {
+            let plain_svt_id = text_system.font_id(&font("Segoe UI Variable Text"))?;
+            let cjk_sample = "我是大语言模型。";
+            let fallback_layout = text_system.layout_line(
+                cjk_sample,
+                px(14.0),
+                &[FontRun {
+                    len: cjk_sample.len(),
+                    font_id: plain_svt_id,
+                }],
+            );
+            let state = text_system.state.read();
+            let fallback_families: Vec<String> = fallback_layout
+                .runs
+                .iter()
+                .map(|run| state.fonts[run.font_id.0].font_family_h.to_string())
+                .collect();
+            assert!(
+                !fallback_families
+                    .iter()
+                    .any(|f| f == "Yu Gothic UI" || f == "Microsoft JhengHei UI"),
+                "default_font_fallback should keep CJK off Yu Gothic UI / JhengHei UI, got {fallback_families:?}"
+            );
+        }
+        Ok(())
     }
 }

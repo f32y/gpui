@@ -3217,6 +3217,8 @@ pub enum TextRenderingMode {
     Subpixel,
     /// Use grayscale text rendering.
     Grayscale,
+    /// Render aliased bi-level glyphs without antialiasing.
+    Aliased,
 }
 
 /// The options that can be configured for a file dialog prompt
@@ -4151,6 +4153,7 @@ mod atlas_tests {
             scale_factor: 2.0,
             is_emoji: false,
             subpixel_rendering: false,
+            aliased: false,
             dilation: 0,
         });
 

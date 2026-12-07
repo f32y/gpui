@@ -392,7 +392,11 @@ impl PlatformTextSystem for WebTextSystem {
             subpixel_offset(params),
             glyph.color,
         )?;
-        if params.subpixel_rendering && !glyph.color {
+        if params.aliased && !glyph.color {
+            for alpha in &mut pixels {
+                *alpha = if *alpha >= 128 { 255 } else { 0 };
+            }
+        } else if params.subpixel_rendering && !glyph.color {
             pixels = pixels.into_iter().flat_map(|alpha| [alpha; 4]).collect();
         }
         Ok((bounds.size, pixels))

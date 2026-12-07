@@ -441,12 +441,17 @@ impl AppleTextSystemState {
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let font = &self.fonts[params.font_id.0];
         let scale = Transform2F::from_scale(params.scale_factor);
+        let options = if params.aliased && !params.is_emoji {
+            font_kit::canvas::RasterizationOptions::Bilevel
+        } else {
+            font_kit::canvas::RasterizationOptions::GrayscaleAa
+        };
         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
             params.glyph_id.0,
             params.font_size.into(),
             scale,
             HintingOptions::None,
-            font_kit::canvas::RasterizationOptions::GrayscaleAa,
+            options,
         )?);
 
         // Expand the bounds by 1 pixel on each side to give CG room for anti-aliasing.
@@ -511,19 +516,21 @@ impl AppleTextSystemState {
             let subpixel_shift = params
                 .subpixel_variant
                 .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+            let antialias = !(params.aliased && !params.is_emoji);
             cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
-            cx.set_allows_antialiasing(true);
-            cx.set_should_antialias(true);
-            cx.set_allows_font_subpixel_positioning(true);
-            cx.set_should_subpixel_position_fonts(true);
+            cx.set_allows_antialiasing(antialias);
+            cx.set_should_antialias(antialias);
+            cx.set_allows_font_subpixel_positioning(antialias);
+            cx.set_should_subpixel_position_fonts(antialias);
             cx.set_allows_font_subpixel_quantization(false);
             cx.set_should_subpixel_quantize_fonts(false);
 
-            if cfg!(target_os = "macos") && params.dilation > 0 {
+            if cfg!(target_os = "macos") && antialias && params.dilation > 0 {
                 let luminance = params.dilation as f64 * 0.25;
                 cx.set_should_smooth_fonts(true);
                 cx.set_gray_fill_color(luminance, 1.0);
             } else {
+                cx.set_should_smooth_fonts(false);
                 cx.set_gray_fill_color(0.0, 1.0);
             }
             self.fonts[params.font_id.0]

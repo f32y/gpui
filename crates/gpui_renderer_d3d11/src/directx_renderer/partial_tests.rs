@@ -41,6 +41,7 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
             scale_factor: 1.,
             is_emoji,
             subpixel_rendering,
+            aliased: false,
             dilation: 0,
         });
 
