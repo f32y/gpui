@@ -935,8 +935,12 @@ impl PlatformWindow for IosWindow {
         WindowBackgroundAppearance::Opaque
     }
 
-    fn set_background_appearance(&self, _background_appearance: WindowBackgroundAppearance) {
+    fn set_background_appearance(
+        &self,
+        _background_appearance: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()> {
         // Could adjust view background color
+        Ok(())
     }
 
     fn minimize(&self) {

@@ -1958,14 +1958,18 @@ impl PlatformWindow for WaylandWindow {
         state.app_id = Some(app_id.to_owned());
     }
 
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+    fn set_background_appearance(
+        &self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()> {
         let mut state = self.borrow_mut();
         if state.background_appearance == background_appearance {
-            return;
+            return Ok(());
         }
         state.background_appearance = background_appearance;
         update_window(state);
         self.0.request_redraw();
+        Ok(())
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

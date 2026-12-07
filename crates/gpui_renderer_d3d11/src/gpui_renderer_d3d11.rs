@@ -5,6 +5,7 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod headless;
+mod host_backdrop;
 
 use std::sync::{
     Arc,
@@ -19,6 +20,7 @@ use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use headless::D3D11HeadlessRenderer;
+pub use host_backdrop::system_blur_enabled;
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]

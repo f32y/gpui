@@ -148,7 +148,12 @@ impl PlatformWindow for HeadlessWindow {
         self.0.borrow().title.clone().unwrap_or_default()
     }
 
-    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
+    fn set_background_appearance(
+        &self,
+        _background: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     fn minimize(&self) {}
 

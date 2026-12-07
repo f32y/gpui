@@ -904,12 +904,16 @@ impl PlatformWindow for WebWindow {
         }
     }
 
-    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
+    fn set_background_appearance(
+        &self,
+        background: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()> {
         let mut state = self.inner.state.borrow_mut();
         state.background_appearance = background;
         state
             .renderer
             .update_transparency(background != WindowBackgroundAppearance::Opaque);
+        Ok(())
     }
 
     fn minimize(&self) {

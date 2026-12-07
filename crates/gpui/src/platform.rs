@@ -1343,8 +1343,32 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    /// Applies the background, using a supported substitute when needed. Errors
+    /// mean the window could not establish a usable rendering surface.
+    fn set_background_appearance(
+        &self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()>;
     fn minimize(&self);
+    /// Place a flyout at `bounds` and show it without giving it focus.
+    ///
+    /// `bounds` is in physical pixels. The flyout window is reused across
+    /// monitors, so its own scale factor is whatever monitor it was last on,
+    /// and logical pixels converted with that factor land in the wrong place
+    /// when the caller's window is on a monitor scaled differently.
+    ///
+    /// Windows created as [`WindowKind::PopUp`] are configured not to activate.
+    /// This path also keeps placement and visibility ordered with
+    /// [`Self::hide_flyout`].
+    fn show_flyout(&self, _bounds: Bounds<DevicePixels>) {}
+    /// Take a flyout back off the screen, in order with [`Self::show_flyout`].
+    ///
+    /// Separate from hiding directly because the two have to be sequenced
+    /// against each other. Dismissing one menu and opening another happens
+    /// within a single event — it is what a right click on top of an open menu
+    /// is — and if the hide arrives after the show, the new menu appears and
+    /// vanishes again.
+    fn hide_flyout(&self) {}
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
@@ -3140,6 +3164,18 @@ pub enum WindowBackgroundAppearance {
     ///
     /// Not always supported.
     Blurred,
+    /// Transparency with the contents behind the window blurred, composed inside
+    /// the window's own composition tree rather than as a window-level system
+    /// backdrop.
+    ///
+    /// The material survives the window not being active, which the system
+    /// backdrop does not: DWM drops that one to a flat color for inactive
+    /// windows. Use it for a window that deliberately never takes activation, so
+    /// that its owner keeps its focused appearance, and which still has to look
+    /// like a native flyout.
+    ///
+    /// Carries no tint of its own; paint one with alpha over it.
+    CompositedBlur,
     /// The Mica backdrop material, supported on Windows 11.
     MicaBackdrop,
     /// The Mica Alt backdrop material, supported on Windows 11.

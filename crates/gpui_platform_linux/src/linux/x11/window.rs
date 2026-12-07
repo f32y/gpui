@@ -1652,10 +1652,14 @@ impl PlatformWindow for X11Window {
         Ok(())
     }
 
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+    fn set_background_appearance(
+        &self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> anyhow::Result<()> {
         let mut state = self.0.state.borrow_mut();
         state.background_appearance = background_appearance;
         state.update_transparency();
+        Ok(())
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

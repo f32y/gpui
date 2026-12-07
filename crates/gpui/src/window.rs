@@ -2143,7 +2143,7 @@ impl Window {
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
-        platform_window.set_background_appearance(window_background);
+        platform_window.set_background_appearance(window_background)?;
 
         match window_bounds {
             WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
@@ -3880,7 +3880,25 @@ impl Window {
     /// Sets the window background appearance.
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
-            .set_background_appearance(background_appearance);
+            .set_background_appearance(background_appearance)
+            .log_err();
+    }
+
+    /// The background actually in use, including any platform fallback.
+    pub fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.platform_window.background_appearance()
+    }
+
+    /// Place this flyout at `bounds`, in physical pixels, and show it without
+    /// giving it focus. Physical because the caller's logical space is scaled
+    /// by its own monitor, which need not be the one this window was last on.
+    pub fn show_flyout(&self, bounds: Bounds<DevicePixels>) {
+        self.platform_window.show_flyout(bounds);
+    }
+
+    /// Take this flyout off the screen, in order with [`Self::show_flyout`].
+    pub fn hide_flyout(&self) {
+        self.platform_window.hide_flyout();
     }
 
     /// Mark the window as dirty at the platform level.

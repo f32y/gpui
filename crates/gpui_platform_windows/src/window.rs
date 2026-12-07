@@ -52,7 +52,6 @@ pub struct WindowsWindowState {
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
-    pub background_appearance: Cell<WindowBackgroundAppearance>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -68,6 +67,10 @@ pub struct WindowsWindowState {
     pub direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
+    /// The appearance the caller asked for. The renderer stores the one in
+    /// effect, which differs while the system cannot draw the requested
+    /// material, and this is what is applied again once it can.
+    requested_background_appearance: Cell<WindowBackgroundAppearance>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -174,7 +177,6 @@ impl WindowsWindowState {
             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
             border_offset,
             appearance: Cell::new(appearance),
-            background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -188,6 +190,7 @@ impl WindowsWindowState {
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
+            requested_background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -510,7 +513,7 @@ impl WindowsWindow {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -594,7 +597,7 @@ impl WindowsWindow {
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
         if params.kind == WindowKind::PopUp {
-            hide_dwm_border(hwnd, windows_build_number);
+            configure_flyout_window(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd)?;
         let placement =
@@ -614,6 +617,58 @@ impl WindowsWindow {
 
         Ok(Self { inner: this })
     }
+}
+
+impl WindowsWindowInner {
+    /// Apply the requested background appearance, or an opaque surface while
+    /// the system is not drawing blur. The host backdrop brush renders black
+    /// then, so the composed material would show as a dark panel under the
+    /// window's translucent tint.
+    fn sync_background_appearance(&self) -> Result<()> {
+        let requested = self.state.requested_background_appearance.get();
+        let effective = if requested == WindowBackgroundAppearance::CompositedBlur
+            && !(self.state.renderer.borrow().composited_blur_available() && system_blur_enabled())
+        {
+            WindowBackgroundAppearance::Opaque
+        } else {
+            requested
+        };
+        if self.state.renderer.borrow().background_appearance() == effective {
+            return Ok(());
+        }
+
+        // Keep the current backdrop active while outstanding surface updates
+        // finish and the replacement alpha pipeline is created.
+        unsafe { DwmFlush() }.log_err();
+        let applied = self
+            .state
+            .renderer
+            .borrow_mut()
+            .set_background_appearance(effective)
+            .context("Failed to switch window render pipeline")?;
+        apply_background_appearance(self.hwnd, self.windows_build_number, applied);
+        Ok(())
+    }
+}
+
+fn configure_flyout_window(hwnd: HWND, windows_build_number: u32) {
+    if windows_build_number < 22000 {
+        return;
+    }
+    // The XAML menu surface uses an eight-pixel overlay radius. DWM clips the
+    // backdrop and the swap chain to the same outer shape.
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            std::mem::size_of_val(&preference) as u32,
+        )
+    }
+    .log_err();
+
+    hide_dwm_border(hwnd, windows_build_number);
 }
 
 impl rwh::HasWindowHandle for WindowsWindow {
@@ -932,7 +987,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        self.state.background_appearance.get()
+        self.state.renderer.borrow().background_appearance()
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -945,36 +1000,81 @@ impl PlatformWindow for WindowsWindow {
             .ok();
     }
 
-    fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        self.state.background_appearance.set(background_appearance);
-        let hwnd = self.inner.hwnd;
-        let build_number = self.inner.windows_build_number;
-
-        // using Dwm APIs for Mica and MicaAlt backdrops.
-        // others follow the set_window_composition_attribute approach
-        match background_appearance {
-            WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, build_number, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, build_number, None, 2);
-            }
-            WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
-            }
-            WindowBackgroundAppearance::MicaBackdrop => {
-                // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, build_number, 2);
-            }
-            WindowBackgroundAppearance::MicaAltBackdrop => {
-                // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, build_number, 4);
-            }
-        }
+    fn set_background_appearance(
+        &self,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        self.state
+            .requested_background_appearance
+            .set(background_appearance);
+        self.inner.sync_background_appearance()
     }
 
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
+    }
+
+    fn hide_flyout(&self) {
+        let hwnd = self.inner.hwnd;
+        // Queued on the executor `show_flyout` uses, so a dismissal followed by
+        // another menu in the same event stays in that order. `ShowWindowAsync`
+        // posts to the window's message queue, which is not sequenced against
+        // that executor at all, and the two can land either way round.
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe { ShowWindow(hwnd, SW_HIDE).ok().log_err() };
+            })
+            .detach();
+    }
+
+    fn show_flyout(&self, bounds: Bounds<DevicePixels>) {
+        let hwnd = self.inner.hwnd;
+        // A flyout window is built once and reused, so the system blur state
+        // read when it was created can be stale by now. Checked before the
+        // window is shown, so the frame its caller renders next already reads
+        // the appearance in effect.
+        self.inner.sync_background_appearance().log_err();
+
+        // Deferred like `resize`: `SetWindowPos` dispatches this window's
+        // messages synchronously, and a caller inside an event handler still has
+        // the application borrowed, so those messages would be dropped.
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe {
+                    // Moved before it is sized. Crossing onto a monitor with a
+                    // different DPI makes `SetWindowPos` send `WM_DPICHANGED`
+                    // partway through, and the handler applies the suggested
+                    // rect, which is this window's size scaled again by the DPI
+                    // ratio. With no size in the first call there is nothing
+                    // for that to rescale; the second call runs at the target
+                    // DPI and so is applied as given.
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        bounds.origin.x.0,
+                        bounds.origin.y.0,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                    .context("unable to move the flyout")
+                    .log_err();
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        bounds.origin.x.0,
+                        bounds.origin.y.0,
+                        bounds.size.width.0,
+                        bounds.size.height.0,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    .context("unable to show the flyout")
+                    .log_err();
+                }
+            })
+            .detach();
     }
 
     fn zoom(&self) {
@@ -1080,11 +1180,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
+        self.state.renderer.borrow_mut().draw(scene).log_err();
     }
 
     #[cfg(feature = "test-support")]
@@ -1092,7 +1188,7 @@ impl PlatformWindow for WindowsWindow {
         self.state
             .renderer
             .borrow_mut()
-            .render_to_image(scene, self.state.background_appearance.get())
+            .render_to_image(scene, self.background_appearance())
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -1648,24 +1744,64 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
+fn apply_background_appearance(
+    hwnd: HWND,
+    windows_build_number: u32,
+    background_appearance: WindowBackgroundAppearance,
+) {
+    // Mica variants use DWM directly; transparent and acrylic modes retain the
+    // legacy composition-attribute fallback for older Windows builds.
+    match background_appearance {
+        WindowBackgroundAppearance::Opaque => {
+            // DWMSBT_NONE clears any system backdrop left by Blurred.
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 1);
+            set_window_composition_attribute(hwnd, windows_build_number, None, 0);
+        }
+        WindowBackgroundAppearance::Transparent => {
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 1);
+            set_window_composition_attribute(hwnd, windows_build_number, None, 2);
+        }
+        WindowBackgroundAppearance::Blurred => {
+            // DWMSBT_TRANSIENTWINDOW is Acrylic. Windows 11 build 22621+
+            // ignores legacy accent-policy Acrylic, so it is only a fallback.
+            if !dwm_set_window_composition_attribute(hwnd, windows_build_number, 3) {
+                set_window_composition_attribute(hwnd, windows_build_number, Some((0, 0, 0, 0)), 4);
+            }
+        }
+        WindowBackgroundAppearance::CompositedBlur => {
+            // The renderer composes this material inside the window's own tree;
+            // a system backdrop on top of it would be the very thing that goes
+            // flat as soon as the window is not active.
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 1);
+        }
+        WindowBackgroundAppearance::MicaBackdrop => {
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 2);
+        }
+        WindowBackgroundAppearance::MicaAltBackdrop => {
+            dwm_set_window_composition_attribute(hwnd, windows_build_number, 4);
+        }
+    }
+}
+
+fn dwm_set_window_composition_attribute(
+    hwnd: HWND,
+    windows_build_number: u32,
+    backdrop_type: u32,
+) -> bool {
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
     // using SetWindowCompositionAttributeType as a fallback
     if windows_build_number < 22621 {
-        return;
+        return false;
     }
 
     unsafe {
-        let result = DwmSetWindowAttribute(
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &backdrop_type as *const _ as *const _,
             std::mem::size_of_val(&backdrop_type) as u32,
-        );
-
-        if !result.is_ok() {
-            return;
-        }
+        )
+        .is_ok()
     }
 }
 

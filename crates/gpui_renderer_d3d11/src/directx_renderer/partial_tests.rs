@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result};
 use gpui::{
@@ -9,75 +8,13 @@ use gpui::{
     TransformationMatrix, Underline, WindowBackgroundAppearance, black, point, px, red, size,
     white,
 };
-use gpui_util::ResultExt;
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        Graphics::Direct3D11::{
-            D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_DESC,
-            D3D11_QUERY_PIPELINE_STATISTICS, ID3D11DeviceContext, ID3D11Query,
-        },
-        System::Ole::OleInitialize,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-            WS_EX_TOOLWINDOW, WS_POPUP,
-        },
-    },
-    core::w,
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_DESC, D3D11_QUERY_PIPELINE_STATISTICS,
+    ID3D11DeviceContext, ID3D11Query,
 };
 
-use crate::FontRenderingParams;
 use crate::directx_devices::DirectXDevices;
-use crate::directx_renderer::D3D11Renderer;
-
-fn test_font_rendering_params() -> FontRenderingParams {
-    FontRenderingParams {
-        gamma_ratios: [0.0; 4],
-        grayscale_enhanced_contrast: 1.0,
-        subpixel_enhanced_contrast: 0.5,
-        is_bgr: false,
-    }
-}
-
-fn new_test_renderer(hwnd: HWND, devices: &DirectXDevices) -> Result<D3D11Renderer> {
-    D3D11Renderer::new(
-        hwnd,
-        devices,
-        false,
-        test_font_rendering_params(),
-        Arc::new(AtomicBool::new(false)),
-    )
-}
-
-struct TestWindow(HWND);
-
-impl TestWindow {
-    fn new() -> Result<Self> {
-        unsafe {
-            OleInitialize(None)?;
-            Ok(Self(CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("partial rendering test"),
-                WS_POPUP,
-                0,
-                0,
-                64,
-                64,
-                None,
-                None,
-                None,
-                None,
-            )?))
-        }
-    }
-}
-
-impl Drop for TestWindow {
-    fn drop(&mut self) {
-        unsafe { DestroyWindow(self.0) }.log_err();
-    }
-}
+use crate::directx_renderer::tests::{TestWindow, new_test_renderer};
 
 #[test]
 fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
@@ -154,6 +91,9 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
         WindowBackgroundAppearance::Opaque,
         WindowBackgroundAppearance::Transparent,
     ] {
+        renderer.set_background_appearance(appearance)?;
+        reference.set_background_appearance(appearance)?;
+
         for frame in 0..24 {
             let scene = scene_for_frame(frame, &tiles);
 
@@ -162,7 +102,7 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
                 devices.device_context.Begin(&partial_query);
             }
 
-            let region = renderer.render_frame(&scene, appearance)?;
+            let region = renderer.render_frame(&scene)?;
 
             // SAFETY: The matching Begin completed before this call.
             unsafe {
@@ -184,7 +124,7 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
                 devices.device_context.Begin(&full_query);
             }
 
-            reference.render(&scene, appearance, None)?;
+            reference.render(&scene, None)?;
 
             // SAFETY: The matching Begin completed before this call.
             unsafe {
@@ -204,6 +144,8 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
             assert_eq!(image, expected, "frame {frame}, appearance {appearance:?}");
 
             renderer.present(region)?;
+
+            renderer.force_full_present = false;
         }
     }
 
@@ -217,11 +159,7 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
     renderer.try_resize(size(DevicePixels(80), DevicePixels(72)))?;
     reference.try_resize(size(DevicePixels(80), DevicePixels(72)))?;
 
-    assert!(
-        renderer
-            .render_frame(&Scene::default(), WindowBackgroundAppearance::Transparent)?
-            .is_none()
-    );
+    assert!(renderer.render_frame(&Scene::default())?.is_none());
     assert_eq!(
         renderer.read_render_target()?,
         reference.render_to_image(&Scene::default(), WindowBackgroundAppearance::Transparent)?,
@@ -294,17 +232,15 @@ fn reused_atlas_identifiers_refresh_pixels_without_scene_changes() -> Result<()>
         scene.finish();
 
         for _ in 0..3 {
-            assert!(
-                renderer
-                    .render_frame(&scene, WindowBackgroundAppearance::Opaque)?
-                    .is_none()
-            );
+            assert!(renderer.render_frame(&scene)?.is_none());
             assert_eq!(
                 renderer.read_render_target()?.get_pixel(12, 12).0,
                 [color, color, color, 255]
             );
 
             renderer.present(None)?;
+
+            renderer.force_full_present = false;
         }
 
         previous_tile = Some(tile);

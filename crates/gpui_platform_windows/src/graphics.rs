@@ -1,10 +1,10 @@
 #[cfg(feature = "d3d11")]
 pub(crate) use gpui_renderer_d3d11::{
-    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
+    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession, system_blur_enabled,
 };
 
 #[cfg(not(feature = "d3d11"))]
-pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
+pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession, system_blur_enabled};
 
 #[cfg(not(feature = "d3d11"))]
 mod unavailable {
@@ -46,6 +46,10 @@ mod unavailable {
         }
     }
 
+    pub(crate) fn system_blur_enabled() -> bool {
+        false
+    }
+
     pub(crate) enum GraphicsRenderer {}
 
     impl GraphicsRenderer {
@@ -61,11 +65,22 @@ mod unavailable {
             match *self {}
         }
 
-        pub(crate) fn draw(
+        pub(crate) fn set_background_appearance(
             &mut self,
-            _scene: &Scene,
             _background_appearance: WindowBackgroundAppearance,
-        ) -> Result<()> {
+        ) -> Result<WindowBackgroundAppearance> {
+            match *self {}
+        }
+
+        pub(crate) fn background_appearance(&self) -> WindowBackgroundAppearance {
+            match *self {}
+        }
+
+        pub(crate) fn composited_blur_available(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn draw(&mut self, _scene: &Scene) -> Result<()> {
             match *self {}
         }
 

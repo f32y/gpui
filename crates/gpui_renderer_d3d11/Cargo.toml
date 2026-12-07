@@ -29,11 +29,21 @@ itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 windows = { workspace = true, features = [
+    "System_Power",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_ViewManagement",
+    "Wdk_System_SystemServices",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_System_SystemInformation",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
 ] }
+windows-numerics = "0.3"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 find-msvc-tools.workspace = true

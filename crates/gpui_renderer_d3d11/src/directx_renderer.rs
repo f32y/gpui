@@ -79,6 +79,7 @@ use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::damage::{FrameDamage, SceneDamage, select_primitives};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::host_backdrop::{HostBackdropComposition, windows_build_number};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -138,13 +139,19 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
-    direct_composition: Option<DirectComposition>,
+    target_alpha_enabled: bool,
+    /// Remembered so a composition rebuilt after device loss matches the
+    /// material the window is configured for.
+    background_appearance: WindowBackgroundAppearance,
+    composited_blur_available: bool,
+    force_full_present: bool,
+    /// Also empty while the composition is being rebuilt after device loss.
+    composition: Option<WindowComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
     damage: SceneDamage,
     partial_scene: Scene,
     atlas_reuse_version: u64,
-    last_background_appearance: Option<WindowBackgroundAppearance>,
 
     width: u32,
     height: u32,
@@ -229,10 +236,23 @@ impl Drop for Annotation<'_> {
     }
 }
 
-struct DirectComposition {
+pub(crate) struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+}
+
+/// How the window's swap chain reaches the screen.
+///
+/// [`Self::Direct`] is plain DirectComposition, a single visual holding the swap
+/// chain, and is what every window uses. [`Self::HostBackdrop`] additionally
+/// carries a blurred backdrop beneath the swap chain, for windows that need the
+/// material while they are not active (see [`crate::HostBackdropComposition`]).
+pub(crate) enum WindowComposition {
+    // Both payloads exist to own the composition: dropping one tears down the
+    // window's tree, so they are held rather than read.
+    Direct(#[expect(dead_code)] DirectComposition),
+    HostBackdrop(#[expect(dead_code)] HostBackdropComposition),
 }
 
 impl DirectXRendererDevices {
@@ -337,9 +357,15 @@ impl D3D11Renderer {
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let target_alpha_enabled = false;
+        let pipelines = DirectXRenderPipelines::new(&devices.device, target_alpha_enabled)
             .context("Creating DirectX render pipelines")?;
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        // The window's appearance arrives later through
+        // `set_background_appearance`, which swaps the composition if it asks
+        // for a material this one cannot draw.
+        let background_appearance = WindowBackgroundAppearance::Opaque;
+        let (composition, background_appearance) =
+            create_window_composition(&devices, &resources, target, background_appearance)?;
 
         Ok(Self {
             target,
@@ -348,13 +374,17 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
-            direct_composition,
+            target_alpha_enabled,
+            background_appearance,
+            composited_blur_available: target.uses_direct_composition()
+                && windows_build_number() >= 22000,
+            force_full_present: false,
+            composition,
             font_rendering_params,
             invalidate_devices,
             damage: SceneDamage::new(BUFFER_COUNT),
             partial_scene: Scene::default(),
             atlas_reuse_version: 0,
-            last_background_appearance: None,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -544,7 +574,7 @@ impl D3D11Renderer {
                     .log_err();
             }
 
-            self.direct_composition.take();
+            self.composition.take();
             self.devices.take();
         }
 
@@ -555,10 +585,11 @@ impl D3D11Renderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let (composition, background_appearance) =
+            create_window_composition(&devices, &resources, target, self.background_appearance)?;
+        let target_alpha_enabled = target_alpha_enabled_for(background_appearance);
+        let pipelines = DirectXRenderPipelines::new(&devices.device, target_alpha_enabled)
             .context("Creating DirectXRenderPipelines")?;
-
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
@@ -573,23 +604,116 @@ impl D3D11Renderer {
         self.resources = Some(resources);
         self.globals = globals;
         self.pipelines = pipelines;
-        self.direct_composition = direct_composition;
+        self.composition = composition;
+        if self.background_appearance == WindowBackgroundAppearance::CompositedBlur
+            && background_appearance == WindowBackgroundAppearance::Opaque
+        {
+            self.composited_blur_available = false;
+        }
+        self.background_appearance = background_appearance;
+        self.target_alpha_enabled = target_alpha_enabled;
+        self.force_full_present = true;
         self.damage.invalidate();
         self.skip_draws = true;
         Ok(())
     }
 
-    /// Renders and presents a scene unless drawing is paused after device recovery.
-    pub fn draw(
+    pub fn set_background_appearance(
         &mut self,
-        scene: &Scene,
+        mut background_appearance: WindowBackgroundAppearance,
+    ) -> Result<WindowBackgroundAppearance> {
+        if background_appearance == WindowBackgroundAppearance::CompositedBlur
+            && !self.composited_blur_available
+        {
+            background_appearance = WindowBackgroundAppearance::Opaque;
+        }
+        let applied = self.rebuild_composition(background_appearance)?;
+        if background_appearance == WindowBackgroundAppearance::CompositedBlur
+            && applied == WindowBackgroundAppearance::Opaque
+        {
+            self.composited_blur_available = false;
+        }
+
+        let target_alpha_enabled = target_alpha_enabled_for(applied);
+        if target_alpha_enabled != self.target_alpha_enabled {
+            let devices = self.devices.as_ref().context("DirectX devices missing")?;
+            // Background appearance changes only on user input, so a one-time
+            // pipeline rebuild is simpler than retaining duplicate states.
+            self.pipelines = DirectXRenderPipelines::new(&devices.device, target_alpha_enabled)
+                .context("Recreating DirectX render pipelines for window transparency")?;
+            self.target_alpha_enabled = target_alpha_enabled;
+        }
+        self.background_appearance = applied;
+        self.force_full_present = true;
+        Ok(applied)
+    }
+
+    pub fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.background_appearance
+    }
+
+    pub fn composited_blur_available(&self) -> bool {
+        self.composited_blur_available
+    }
+
+    /// Swap the composition when the appearance crosses between a DWM-drawn
+    /// backdrop and one composed in the window's own tree. Both build a
+    /// composition target for the same `HWND` and only one can own it, so the old
+    /// tree is dropped before the new one is built.
+    fn rebuild_composition(
+        &mut self,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
+    ) -> Result<WindowBackgroundAppearance> {
+        let RenderTargetKind::Window {
+            hwnd,
+            disable_direct_composition: false,
+        } = self.target
+        else {
+            return Ok(background_appearance);
+        };
+        if self.composition.as_ref().is_some_and(|composition| {
+            composition.is_host_backdrop() == host_backdrop_wanted(background_appearance)
+        }) {
+            return Ok(background_appearance);
+        }
+
+        // Cloned so the borrow of `self` ends before the composition is replaced;
+        // both are reference-counted interfaces, not copies of any resource.
+        let devices = self.devices.as_ref().context("DirectX devices missing")?;
+        let dxgi_device = devices
+            .dxgi_device
+            .as_ref()
+            .context("DXGI device missing")?
+            .clone();
+        let swap_chain = self
+            .resources
+            .as_ref()
+            .context("DirectX resources missing")?
+            .swap_chain
+            .as_ref()
+            .context("swap chain missing")?
+            .clone();
+
+        self.composition = None;
+        let (composition, applied) =
+            WindowComposition::new(&dxgi_device, hwnd, background_appearance, &swap_chain)?;
+        self.composition = Some(composition);
+        self.force_full_present = true;
+
+        Ok(applied)
+    }
+
+    /// Renders and presents a scene unless drawing is paused after device recovery.
+    pub fn draw(&mut self, scene: &Scene) -> Result<()> {
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        debug_assert_eq!(
+            self.target_alpha_enabled,
+            target_alpha_enabled_for(self.background_appearance)
+        );
         // Bound the present queue without blocking indefinitely on a stalled compositor.
         if let Some(waitable) = self
             .resources
@@ -605,30 +729,26 @@ impl D3D11Renderer {
             }
         }
         let result = self
-            .render_frame(scene, background_appearance)
+            .render_frame(scene)
             .and_then(|region| self.present(region));
         if let Err(error) = result {
             self.damage.invalidate();
             return Err(error);
         }
+        self.force_full_present = false;
         Ok(())
     }
 
-    fn render_frame(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<Option<RECT>> {
+    fn render_frame(&mut self, scene: &Scene) -> Result<Option<RECT>> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let atlas_reuse_version = self.atlas.reuse_version();
-        if !devices.supports_clear_view
+        if self.force_full_present
+            || !devices.supports_clear_view
             || self.atlas_reuse_version != atlas_reuse_version
-            || self.last_background_appearance != Some(background_appearance)
         {
             self.damage.invalidate();
         }
         self.atlas_reuse_version = atlas_reuse_version;
-        self.last_background_appearance = Some(background_appearance);
         let viewport = Bounds {
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
             size: size(
@@ -636,7 +756,7 @@ impl D3D11Renderer {
                 ScaledPixels(self.height as f32),
             ),
         };
-        let clear = clear_color(background_appearance);
+        let clear = clear_color(self.background_appearance);
         match self.damage.update(scene, None, viewport) {
             FrameDamage::Full => {
                 self.render_region(scene, clear, None)?;
@@ -845,8 +965,9 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
+        self.set_background_appearance(background_appearance)?;
         self.damage.invalidate();
-        self.render(scene, clear_color(background_appearance))?;
+        self.render(scene, clear_color(self.background_appearance))?;
         self.read_render_target()
     }
 
@@ -1583,27 +1704,27 @@ impl Drop for DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, target_alpha_enabled: bool) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
@@ -1612,14 +1733,14 @@ impl DirectXRenderPipelines {
             "underline_pipeline",
             ShaderModule::Underline,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
@@ -1633,7 +1754,7 @@ impl DirectXRenderPipelines {
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            create_blend_state(device, target_alpha_enabled)?,
         )?;
         let backdrop_downsample_pipeline = PipelineState::new(
             device,
@@ -1654,9 +1775,9 @@ impl DirectXRenderPipelines {
             "backdrop_composite_pipeline",
             ShaderModule::BackdropComposite,
             1,
-            create_blend_state_for_backdrop_composite(device)?,
+            create_blend_state_for_backdrop_composite(device, target_alpha_enabled)?,
         )?;
-        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device, target_alpha_enabled)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1674,6 +1795,62 @@ impl DirectXRenderPipelines {
             backdrop_composite_pipeline,
         })
     }
+}
+
+impl WindowComposition {
+    /// Build the composition `background_appearance` calls for and point it at
+    /// `swap_chain`.
+    pub fn new(
+        dxgi_device: &IDXGIDevice,
+        hwnd: HWND,
+        background_appearance: WindowBackgroundAppearance,
+        swap_chain: &IDXGISwapChain1,
+    ) -> Result<(Self, WindowBackgroundAppearance)> {
+        let mut applied = background_appearance;
+        if host_backdrop_wanted(background_appearance) {
+            let host: Result<_> = (|| {
+                #[cfg(test)]
+                tests::check_backdrop_stage(tests::BackdropStage::Create)?;
+                let composition = HostBackdropComposition::new(hwnd)
+                    .context("Creating HostBackdropComposition")?;
+                #[cfg(test)]
+                tests::check_backdrop_stage(tests::BackdropStage::Attach)?;
+                composition
+                    .set_swap_chain(swap_chain)
+                    .context("Setting swap chain for HostBackdropComposition")?;
+                Ok(composition)
+            })();
+            match host {
+                Ok(composition) => return Ok((Self::HostBackdrop(composition), applied)),
+                Err(error) => {
+                    log::warn!(
+                        "Composited background unavailable; using an opaque surface: {error:#}"
+                    );
+                    applied = WindowBackgroundAppearance::Opaque;
+                }
+            }
+        }
+
+        let composition =
+            DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+        composition
+            .set_swap_chain(swap_chain)
+            .context("Setting swap chain for DirectComposition")?;
+        Ok((Self::Direct(composition), applied))
+    }
+
+    fn is_host_backdrop(&self) -> bool {
+        matches!(self, Self::HostBackdrop(_))
+    }
+}
+
+/// Whether `background_appearance` needs its material composed in the window's
+/// own tree instead of asked of DWM.
+fn host_backdrop_wanted(background_appearance: WindowBackgroundAppearance) -> bool {
+    matches!(
+        background_appearance,
+        WindowBackgroundAppearance::CompositedBlur
+    )
 }
 
 impl DirectComposition {
@@ -1923,7 +2100,7 @@ struct OpaqueQuadPipeline {
 }
 
 impl OpaqueQuadPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device, target_alpha_enabled: bool) -> Result<Self> {
         let vertex = create_vertex_shader(
             device,
             shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
@@ -1935,7 +2112,7 @@ impl OpaqueQuadPipeline {
         Ok(OpaqueQuadPipeline {
             vertex,
             fragment,
-            blend_state: create_opaque_blend_state(device)?,
+            blend_state: create_opaque_blend_state(device, target_alpha_enabled)?,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
         })
     }
@@ -2086,17 +2263,18 @@ impl Drop for D3D11Renderer {
 }
 
 /// Attaches a window's composition swap chain to the window, if it uses DirectComposition.
-fn create_direct_composition(
+fn create_window_composition(
     devices: &DirectXRendererDevices,
     resources: &DirectXResources,
     target: RenderTargetKind,
-) -> Result<Option<DirectComposition>> {
+    background_appearance: WindowBackgroundAppearance,
+) -> Result<(Option<WindowComposition>, WindowBackgroundAppearance)> {
     let RenderTargetKind::Window {
         hwnd,
         disable_direct_composition: false,
     } = target
     else {
-        return Ok(None);
+        return Ok((None, background_appearance));
     };
     let dxgi_device = devices
         .dxgi_device
@@ -2106,12 +2284,9 @@ fn create_direct_composition(
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
-    composition
-        .set_swap_chain(swap_chain)
-        .context("Setting swap chain for DirectComposition")?;
-    Ok(Some(composition))
+    let (composition, applied) =
+        WindowComposition::new(dxgi_device, hwnd, background_appearance, swap_chain)?;
+    Ok((Some(composition), applied))
 }
 
 /// The color a window's frame starts from before the scene is drawn.
@@ -2391,9 +2566,28 @@ fn create_rasterizer_state(
     Ok(rasterizer_state)
 }
 
+/// Opaque composition still needs RGB blending for antialiased edges and
+/// translucent controls; suppressing only alpha writes keeps the back buffer
+/// at the clear value of 1 without breaking those primitives.
+fn render_target_write_mask(target_alpha_enabled: bool) -> u8 {
+    let all = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    if target_alpha_enabled {
+        all
+    } else {
+        all & !(D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8)
+    }
+}
+
+fn target_alpha_enabled_for(background_appearance: WindowBackgroundAppearance) -> bool {
+    !matches!(background_appearance, WindowBackgroundAppearance::Opaque)
+}
+
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
-fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_blend_state(
+    device: &ID3D11Device,
+    target_alpha_enabled: bool,
+) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -2402,7 +2596,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    desc.RenderTarget[0].RenderTargetWriteMask = render_target_write_mask(target_alpha_enabled);
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
@@ -2411,7 +2605,10 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
 }
 
 #[inline]
-fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_opaque_blend_state(
+    device: &ID3D11Device,
+    target_alpha_enabled: bool,
+) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = false.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -2420,7 +2617,7 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    desc.RenderTarget[0].RenderTargetWriteMask = render_target_write_mask(target_alpha_enabled);
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
@@ -2482,7 +2679,10 @@ fn create_blend_state_for_backdrop_pass(device: &ID3D11Device) -> Result<ID3D11B
 /// transparency it already had. An opaque window clears its alpha to one, where
 /// this factor is the identity.
 #[inline]
-fn create_blend_state_for_backdrop_composite(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_blend_state_for_backdrop_composite(
+    device: &ID3D11Device,
+    target_alpha_enabled: bool,
+) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
@@ -2491,7 +2691,7 @@ fn create_blend_state_for_backdrop_composite(device: &ID3D11Device) -> Result<ID
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
-    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    desc.RenderTarget[0].RenderTargetWriteMask = render_target_write_mask(target_alpha_enabled);
     unsafe {
         let mut state = None;
         device.CreateBlendState(&desc, Some(&mut state))?;
@@ -2510,8 +2710,7 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
     // It does not make sense to draw transparent subpixel-rendered text, since it cannot be meaningfully alpha-blended onto anything else.
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-    desc.RenderTarget[0].RenderTargetWriteMask =
-        D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 & !D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
+    desc.RenderTarget[0].RenderTargetWriteMask = render_target_write_mask(false);
 
     unsafe {
         let mut state = None;
@@ -2736,5 +2935,180 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    use crate::FontRenderingParams;
+    use crate::directx_devices::DirectXDevices;
+    use crate::directx_renderer::{
+        D3D11Renderer, WindowComposition, render_target_write_mask, target_alpha_enabled_for,
+    };
+    use crate::host_backdrop::windows_build_number;
+    use anyhow::Result;
+    use gpui::{DevicePixels, Scene, WindowBackgroundAppearance, size};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Direct3D11::D3D11_COLOR_WRITE_ENABLE_ALPHA;
+    use windows::Win32::System::Ole::OleInitialize;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum BackdropStage {
+        Create,
+        Attach,
+    }
+
+    thread_local! {
+        static BACKDROP_FAILURE: Cell<Option<BackdropStage>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn check_backdrop_stage(stage: BackdropStage) -> Result<()> {
+        BACKDROP_FAILURE.with(|failure| {
+            if failure.get() == Some(stage) {
+                failure.set(None);
+                anyhow::bail!("injected backdrop initialization failure");
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn test_font_rendering_params() -> FontRenderingParams {
+        FontRenderingParams {
+            gamma_ratios: [0.0; 4],
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        }
+    }
+
+    pub(super) fn new_test_renderer(hwnd: HWND, devices: &DirectXDevices) -> Result<D3D11Renderer> {
+        D3D11Renderer::new(
+            hwnd,
+            devices,
+            false,
+            test_font_rendering_params(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(super) struct TestWindow(pub(super) HWND);
+
+    impl TestWindow {
+        pub(super) fn new() -> Result<Self> {
+            unsafe {
+                OleInitialize(None)?;
+                Ok(Self(CreateWindowExW(
+                    WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("menu rendering test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?))
+            }
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0).unwrap() };
+        }
+    }
+
+    fn assert_opaque_surface_draws(renderer: &mut D3D11Renderer) -> Result<()> {
+        assert_eq!(
+            renderer.background_appearance(),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert!(matches!(
+            renderer.composition,
+            Some(WindowComposition::Direct(_))
+        ));
+        assert!(!renderer.target_alpha_enabled);
+        renderer.try_resize(size(DevicePixels(64), DevicePixels(64)))?;
+        renderer.mark_drawable();
+        renderer.draw(&Scene::default())
+    }
+
+    #[test]
+    fn unavailable_backdrop_keeps_a_drawable_surface_after_reuse_and_recovery() -> Result<()> {
+        let window = TestWindow::new()?;
+        let devices = DirectXDevices::new()?;
+        let mut renderer = new_test_renderer(window.0, &devices)?;
+        renderer.composited_blur_available = false;
+        for _ in 0..2 {
+            assert_eq!(
+                renderer.set_background_appearance(WindowBackgroundAppearance::CompositedBlur)?,
+                WindowBackgroundAppearance::Opaque
+            );
+            assert_opaque_surface_draws(&mut renderer)?;
+        }
+        renderer.handle_device_lost_impl(&devices)?;
+        assert_opaque_surface_draws(&mut renderer)
+    }
+
+    #[test]
+    fn failed_backdrop_creation_or_attachment_restores_the_content_surface() -> Result<()> {
+        for stage in [BackdropStage::Create, BackdropStage::Attach] {
+            if stage == BackdropStage::Attach && windows_build_number() < 22000 {
+                continue;
+            }
+            let window = TestWindow::new()?;
+            let devices = DirectXDevices::new()?;
+            let mut renderer = new_test_renderer(window.0, &devices)?;
+            renderer.composited_blur_available = true;
+            BACKDROP_FAILURE.with(|failure| failure.set(Some(stage)));
+            assert_eq!(
+                renderer.set_background_appearance(WindowBackgroundAppearance::CompositedBlur)?,
+                WindowBackgroundAppearance::Opaque
+            );
+            BACKDROP_FAILURE.with(|failure| assert!(failure.get().is_none()));
+            assert!(!renderer.composited_blur_available);
+            assert_opaque_surface_draws(&mut renderer)?;
+            assert_eq!(
+                renderer.set_background_appearance(WindowBackgroundAppearance::CompositedBlur)?,
+                WindowBackgroundAppearance::Opaque
+            );
+
+            // Recovery must make the same substitution if a previously usable
+            // backdrop cannot be rebuilt with the replacement graphics device.
+            renderer.background_appearance = WindowBackgroundAppearance::CompositedBlur;
+            BACKDROP_FAILURE.with(|failure| failure.set(Some(stage)));
+            renderer.handle_device_lost_impl(&devices)?;
+            BACKDROP_FAILURE.with(|failure| assert!(failure.get().is_none()));
+            assert_opaque_surface_draws(&mut renderer)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_target_write_mask_blocks_only_alpha() {
+        let alpha = D3D11_COLOR_WRITE_ENABLE_ALPHA.0 as u8;
+        let opaque = render_target_write_mask(false);
+        let transparent = render_target_write_mask(true);
+
+        assert_eq!(opaque & alpha, 0);
+        assert_ne!(transparent & alpha, 0);
+        assert_eq!(opaque | alpha, transparent);
+        assert!(!target_alpha_enabled_for(
+            WindowBackgroundAppearance::Opaque
+        ));
+        assert!(target_alpha_enabled_for(
+            WindowBackgroundAppearance::Blurred
+        ));
     }
 }
