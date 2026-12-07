@@ -915,6 +915,13 @@ impl VisualTestContext {
         self.cx.background_executor.run_until_parked();
     }
 
+    /// Run a platform frame callback, including queued next-frame work.
+    pub fn simulate_frame(&self) {
+        self.cx
+            .test_window(self.window)
+            .simulate_frame_request(Default::default());
+    }
+
     /// Dispatch the action to the currently focused node.
     pub fn dispatch_action<A>(&mut self, action: A)
     where

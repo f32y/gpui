@@ -1,8 +1,9 @@
+use crate::window::a11y::cache::{self, CachedA11y};
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    Element, ElementId, Entity, EntityId, FocusId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce, Size,
+    Style, StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window, window::PaintTransform};
 use anyhow::Result;
@@ -247,6 +248,20 @@ impl<T: Render> View for Entity<T> {
 }
 
 impl<T: Render> Entity<T> {
+    /// Cache a subtree clipped to its layout bounds. Fully visible subtrees can
+    /// reuse drawing at a new position when their callbacks support offsets.
+    /// Partly clipped content and unsupported handlers are rendered again.
+    /// Custom elements must update retained geometry through
+    /// [`Window::on_draw_with_offset`] and use
+    /// [`Window::on_mouse_event_with_offset`] for handlers that capture bounds.
+    /// Element event handlers must not capture absolute layout coordinates.
+    #[track_caller]
+    pub fn cached_clipped(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
+        let mut element = ViewElement::with_type_name(self, type_name::<T>()).cached(style);
+        element.clip = true;
+        element
+    }
+
     /// Embed this entity as a cached [`ViewElement`] laid out at `style`.
     ///
     /// The rendered subtree is reused until the entity is notified (or the
@@ -267,6 +282,7 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    clip: bool,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -289,6 +305,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            clip: false,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -324,6 +341,8 @@ struct ViewElementState {
     /// after the render so a global the subtree itself mutates while
     /// rendering does not bust its own cache on every frame.
     global_generation: u64,
+    a11y: Option<CachedA11y>,
+    paint_offset: Point<Pixels>,
 }
 
 struct ViewElementCacheKey {
@@ -332,6 +351,51 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     opacity: f32,
     paint_transform: Option<PaintTransform>,
+    a11y_active: bool,
+    focus: Option<FocusId>,
+    clipped: bool,
+    scale: f32,
+}
+
+impl ViewElementState {
+    fn can_reuse(
+        &self,
+        next: &ViewElementCacheKey,
+        entity_id: EntityId,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let previous = &self.cache_key;
+        if previous.clipped != next.clipped
+            || previous.scale != next.scale
+            || previous.text_style != next.text_style
+            || previous.opacity.to_bits() != next.opacity.to_bits()
+            || !PaintTransform::eq_bits(previous.paint_transform, next.paint_transform)
+            || previous.a11y_active != next.a11y_active
+            || (next.a11y_active && previous.focus != next.focus)
+            || (next.a11y_active && window.cache_has_deferred_draws(&self.prepaint_range))
+            || window.dirty_views.contains(&entity_id)
+            || window.refreshing
+            || cx.globals_changed_since(&self.accessed_globals, self.global_generation)
+        {
+            return false;
+        }
+        if previous.bounds == next.bounds && previous.content_mask == next.content_mask {
+            return true;
+        }
+
+        // Glyph rasterization depends on the fractional device-pixel origin.
+        // An integer translation preserves the selected atlas images.
+        let offset = (next.bounds.origin - previous.bounds.origin).scale(next.scale);
+        next.clipped
+            && previous.bounds.size == next.bounds.size
+            && previous.content_mask.bounds == previous.bounds
+            && next.content_mask.bounds == next.bounds
+            && offset.x.0.fract() == 0.
+            && offset.y.0.fract() == 0.
+            && self.a11y.as_ref().is_none_or(CachedA11y::can_translate)
+            && window.can_translate_cache(&self.prepaint_range, &self.paint_range)
+    }
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -417,6 +481,7 @@ impl<V: View> Element for ViewElement<V> {
             let start = window.window_profiler.begin_view();
             let prepainted = prepaint_view(
                 entity_id,
+                self.clip,
                 global_id,
                 bounds,
                 element,
@@ -524,6 +589,7 @@ fn request_layout_component(
 #[inline(never)]
 fn prepaint_view(
     entity_id: EntityId,
+    clip: bool,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
     element: &mut Option<AnyElement>,
@@ -541,31 +607,45 @@ fn prepaint_view(
         window.with_element_state::<ViewElementState, _>(
             global_id.unwrap(),
             |element_state, window| {
-                let content_mask = window.content_mask();
+                let mut content_mask = window.content_mask();
+                if clip {
+                    content_mask.bounds = content_mask.bounds.intersect(&bounds);
+                }
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();
                 let paint_transform = window.paint_transform;
+                let a11y_active = window.is_a11y_active();
+                let focus = window.focused(cx).map(|handle| handle.id);
+                let scale = window.scale_factor();
+                let cache_key = ViewElementCacheKey {
+                    bounds,
+                    content_mask,
+                    text_style,
+                    opacity,
+                    paint_transform,
+                    a11y_active,
+                    focus,
+                    clipped: clip,
+                    scale,
+                };
 
-                // Opacity is compared by bits so that a NaN opacity still matches itself
-                // and the view keeps using its cache.
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && PaintTransform::eq_bits(
-                        element_state.cache_key.paint_transform,
-                        paint_transform,
-                    )
-                    && !window.dirty_views.contains(&entity_id)
-                    && !window.refreshing
-                    && !cx.globals_changed_since(
-                        &element_state.accessed_globals,
-                        element_state.global_generation,
-                    )
+                    && element_state.can_reuse(&cache_key, entity_id, window, cx)
                 {
                     let prepaint_start = window.prepaint_index();
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
+                    let offset = bounds.origin - element_state.cache_key.bounds.origin;
+                    window.reuse_prepaint_with_offset(
+                        element_state.prepaint_range.clone(),
+                        offset,
+                        cx,
+                    );
+                    if let Some(a11y) = &mut element_state.a11y {
+                        a11y.translate(offset, scale);
+                        a11y.prepaint(&mut window.a11y);
+                    }
+                    element_state.paint_offset = offset;
+                    element_state.cache_key.bounds = bounds;
+                    element_state.cache_key.content_mask = content_mask;
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     cx.extend_accessed_globals(&element_state.accessed_globals);
@@ -577,6 +657,7 @@ fn prepaint_view(
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
+                let a11y_start = cache::index(&window.a11y);
                 let ((element, accessed_entities), accessed_globals) =
                     cx.detect_accessed_globals(|cx| {
                         cx.detect_accessed_entities(|cx| {
@@ -586,7 +667,9 @@ fn prepaint_view(
                                 window,
                                 cx,
                             );
-                            element.prepaint_at(bounds.origin, window, cx);
+                            window.with_content_mask(Some(content_mask), |window| {
+                                element.prepaint_at(bounds.origin, window, cx);
+                            });
                             element
                         })
                     });
@@ -601,15 +684,11 @@ fn prepaint_view(
                         accessed_entities,
                         accessed_globals,
                         global_generation,
+                        a11y: a11y_start.map(|start| cache::capture(&window.a11y, start)),
+                        paint_offset: Point::default(),
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        cache_key: ViewElementCacheKey {
-                            bounds,
-                            content_mask,
-                            text_style,
-                            opacity,
-                            paint_transform,
-                        },
+                        cache_key,
                     },
                 )
             },
@@ -660,16 +739,33 @@ fn paint_view(
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let (((), accessed_entities), accessed_globals) =
                             cx.detect_accessed_globals(|cx| {
-                                cx.detect_accessed_entities(|cx| element.paint(window, cx))
+                                cx.detect_accessed_entities(|cx| {
+                                    window.with_content_mask(
+                                        Some(element_state.cache_key.content_mask),
+                                        |window| {
+                                            element.paint(window, cx);
+                                        },
+                                    );
+                                })
                             });
                         element_state.accessed_entities.extend(accessed_entities);
                         element_state.accessed_globals.extend(accessed_globals);
                         element_state.global_generation = cx.global_generation();
                         window.refreshing = refreshing;
+                        if let Some(a11y) = &mut element_state.a11y {
+                            a11y.capture_actions(&window.a11y);
+                        }
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.paint_transform = paint_transform;
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        window.reuse_paint_with_offset(
+                            element_state.paint_range.clone(),
+                            element_state.paint_offset,
+                            cx,
+                        );
+                        if let Some(a11y) = &element_state.a11y {
+                            a11y.paint(&mut window.a11y);
+                        }
                         if !PaintTransform::eq_bits(
                             element_state.cache_key.paint_transform,
                             paint_transform,

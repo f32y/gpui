@@ -289,6 +289,32 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_with_offset(range, prev_scene, Point::default());
+    }
+
+    pub(crate) fn can_translate(&self, range: Range<usize>) -> bool {
+        self.paint_operations[range]
+            .iter()
+            .all(|operation| match operation {
+                PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => {
+                    sprite.transformation == TransformationMatrix::unit()
+                        && sprite.animation == SpriteAnimationId::NONE
+                }
+                PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => {
+                    sprite.transformation == TransformationMatrix::unit()
+                }
+                PaintOperation::Primitive(Primitive::Path(_))
+                | PaintOperation::Primitive(Primitive::NativeView(_)) => false,
+                _ => true,
+            })
+    }
+
+    pub(crate) fn replay_with_offset(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        offset: Point<ScaledPixels>,
+    ) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -299,7 +325,9 @@ impl Scene {
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        let mut primitive = primitive.clone();
+                        primitive.translate(offset);
+                        self.insert_primitive(primitive);
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
@@ -509,6 +537,28 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    fn translate(&mut self, offset: Point<ScaledPixels>) {
+        if offset == Point::default() {
+            return;
+        }
+        let (bounds, mask) = match self {
+            Self::Shadow(value) => {
+                value.shape_bounds.origin += offset;
+                (&mut value.bounds, &mut value.content_mask)
+            }
+            Self::Quad(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::Underline(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::MonochromeSprite(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::SubpixelSprite(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::PolychromeSprite(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::Surface(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::NativeView(value) => (&mut value.bounds, &mut value.content_mask),
+            Self::Path(_) => return,
+        };
+        bounds.origin += offset;
+        mask.bounds.origin += offset;
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
