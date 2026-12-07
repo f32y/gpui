@@ -1383,6 +1383,7 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation float4 tile_uv_bounds: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1393,7 +1394,20 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     PolychromeSprite sprite = poly_sprites[sprite_id];
     ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+
+    // The sprite sampler wraps, and tiles are packed with no gutter, so a
+    // bilinear tap at the edge of a tile reaches half a texel past it: into
+    // the neighbouring tile, or around to the texture's opposite edge on a
+    // tile that fills its own texture. Precomputing the half-texel inset in
+    // the vertex shader keeps every fragment tap inside the tile without
+    // losing the simple-sprite fragment fast path.
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 tile_origin = float2(sprite.tile.bounds.origin);
+    float2 tile_size = float2(sprite.tile.bounds.size);
+    float2 tile_position = (tile_origin + vertex.unit_vertex * tile_size) / atlas_size;
+    float2 tile_min = (tile_origin + 0.5) / atlas_size;
+    float2 tile_max = max(tile_min, (tile_origin + tile_size - 0.5) / atlas_size);
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;
@@ -1401,11 +1415,13 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
+    output.tile_uv_bounds = float4(tile_min, tile_max);
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    float2 tile_position = clamp(input.tile_position, input.tile_uv_bounds.xy, input.tile_uv_bounds.zw);
+    float4 color = t_sprite.Sample(s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }
