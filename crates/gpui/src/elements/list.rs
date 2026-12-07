@@ -7,15 +7,28 @@
 //!
 //! If all of your elements are the same height, see [`crate::UniformList`] for a simpler API
 
+use crate::smooth_scroll::{SmoothWheel, SmoothWheelMotion};
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
     Window, point, px, size,
 };
+use gpui_scheduler::Instant;
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
+
+/// How far one wheel line moves the list. The list measures its own scrolling
+/// in pixels rather than in rows, so this is a fixed travel per line instead
+/// of a row height.
+const SMOOTH_WHEEL_LINE_PIXELS: f32 = 100. / 3.;
+
+/// How much of the viewport a jump to the end slides through. The wheel's
+/// easing carries a long distance in barely more time than a short one, so a
+/// full screen of travel arrives as a blur; half a screen stays readable
+/// while it settles and still feels immediate.
+const JUMP_TO_END_RUNWAY: f32 = 0.5;
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
@@ -74,6 +87,25 @@ struct StateInner {
     estimate_unmeasured_heights: bool,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    smooth_wheel_enabled: bool,
+    smooth_wheel_motion: Option<SmoothWheelMotion>,
+    /// A position asked for with the wheel's own easing rather than a jump.
+    /// Held until the next layout, because turning it into a distance needs
+    /// the viewport height, which only a laid-out list knows.
+    pending_smooth_scroll: Option<PendingSmoothScroll>,
+    /// Set while a motion aimed at the end is in flight, so tail following
+    /// resumes at the moment it lands. Content that arrived while it was
+    /// travelling would otherwise leave it stranded short of the live end,
+    /// with no later frame able to tell that it was heading there.
+    resume_tail_on_arrival: bool,
+}
+
+/// A position the application asked the list to ease towards.
+enum PendingSmoothScroll {
+    /// Ease to a named offset.
+    To(ListOffset),
+    /// Ease to the very end of the content and follow the tail from there.
+    ToEnd,
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +357,10 @@ impl ListState {
             estimate_unmeasured_heights: false,
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            smooth_wheel_enabled: false,
+            smooth_wheel_motion: None,
+            pending_smooth_scroll: None,
+            resume_tail_on_arrival: false,
         })))
     }
 
@@ -337,9 +373,27 @@ impl ListState {
             return;
         }
 
+        state.cancel_smooth_wheel();
         let scroll_top = state.logical_scroll_top();
         state.alignment = alignment;
         state.set_scroll_anchor(Some(scroll_top));
+    }
+
+    /// Enable animated scrolling for line-based wheel input on this list
+    /// alone. A list whose owner never calls this still animates whenever
+    /// `App::set_smooth_wheel_scrolling` turned the motion on application
+    /// wide, which is what reaches lists built inside a component the caller
+    /// cannot get a handle to.
+    pub fn set_smooth_wheel_enabled(&self, enabled: bool) {
+        let state = &mut *self.0.borrow_mut();
+        if state.smooth_wheel_enabled == enabled {
+            return;
+        }
+
+        state.smooth_wheel_enabled = enabled;
+        if !enabled {
+            state.cancel_smooth_wheel();
+        }
     }
 
     fn unmeasured_items(count: usize, size_hint: Option<Size<Pixels>>) -> SumTree<ListItem> {
@@ -418,6 +472,7 @@ impl ListState {
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
         state.scrollbar_drag_start_height = None;
+        state.cancel_smooth_wheel();
         state.items = Self::unmeasured_items(count, size_hint);
     }
 
@@ -580,6 +635,7 @@ impl ListState {
 
         let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -612,6 +668,7 @@ impl ListState {
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
         let item_count = state.items.summary().count;
         state.set_scroll_anchor(Some(ListOffset {
             item_ix: item_count,
@@ -628,6 +685,7 @@ impl ListState {
             self.pause_following_tail();
         }
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
 
         match mode {
             FollowMode::Normal => {
@@ -657,6 +715,7 @@ impl ListState {
     /// to the end.
     pub fn pause_following_tail(&self) {
         let state = &mut *self.0.borrow_mut();
+        state.resume_tail_on_arrival = false;
         if state.follow_state.is_following()
             && let Some(anchor) = state.scroll_anchor.as_mut()
         {
@@ -684,6 +743,7 @@ impl ListState {
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -697,9 +757,66 @@ impl ListState {
         state.set_scroll_anchor(Some(scroll_top));
     }
 
+    /// Scroll the list to the given offset, easing there over a few frames
+    /// the way a wheel detent does instead of jumping.
+    ///
+    /// The motion begins on the next layout: the distance it has to travel is
+    /// measured against the viewport, whose height is only known once the list
+    /// has been laid out. Callers reaching this from outside a frame — a key
+    /// handler, a timer — must notify their view, because a demand-driven
+    /// frame pump does not wake for a request parked here.
+    pub fn scroll_to_smooth(&self, scroll_top: ListOffset) {
+        self.0.borrow_mut().pending_smooth_scroll = Some(PendingSmoothScroll::To(scroll_top));
+    }
+
+    /// Ease the list down to the very end, taking up tail following again
+    /// once it arrives, so content that lands while it travels does not stop
+    /// short of the live end.
+    ///
+    /// Travel is capped at a fraction of the viewport. From further up, the
+    /// whole content between here and the end would sweep past within the
+    /// same fraction of a second and read as a flicker; covering a bounded
+    /// distance shows the reader which way the view moved however far back
+    /// they were.
+    ///
+    /// Like [`scroll_to_smooth`](Self::scroll_to_smooth) the motion begins on
+    /// the next layout, so a caller reaching this from outside a frame must
+    /// notify their view.
+    pub fn scroll_to_end_smooth(&self) {
+        self.0.borrow_mut().pending_smooth_scroll = Some(PendingSmoothScroll::ToEnd);
+    }
+
+    /// Name the position the list is currently showing, so a change to the
+    /// content or to the padding around it cannot move it.
+    ///
+    /// A bottom-aligned list represents its end as no position at all, and
+    /// that sentinel means "wherever the end now is": space added below the
+    /// content would carry the view down into it. Naming the position keeps
+    /// the reading position where the reader left it.
+    pub fn freeze_scroll_position(&self) {
+        let state = &mut *self.0.borrow_mut();
+        state.follow_state.stop_following();
+
+        let height = state
+            .last_layout_bounds
+            .map_or(px(0.), |bounds| bounds.size.height);
+        let scroll_top = state.pixel_scroll_top(height);
+        let (start, ..) =
+            state
+                .items
+                .find::<ListItemSummary, _>((), &Height(scroll_top), Bias::Right);
+        let scroll_top = ListOffset {
+            item_ix: start.count,
+            offset_in_item: scroll_top - start.height,
+        };
+
+        state.set_scroll_anchor(Some(scroll_top));
+    }
+
     /// Scroll the list to the given item, such that the item is fully visible.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
 
         let mut scroll_top = state.logical_scroll_top();
         let height = state
@@ -765,6 +882,7 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.cancel_smooth_wheel();
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
     }
 
@@ -787,7 +905,9 @@ impl ListState {
 
     /// Set the offset from the scrollbar
     pub fn set_offset_from_scrollbar(&self, point: Point<Pixels>) {
-        self.0.borrow_mut().set_offset_from_scrollbar(point);
+        let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_wheel();
+        state.set_offset_from_scrollbar(point);
     }
 
     /// Returns the maximum scroll offset according to the items we have measured.
@@ -871,6 +991,18 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    fn cancel_smooth_wheel(&mut self) {
+        self.smooth_wheel_motion = None;
+        // Every direct positioning call cancels the motion in flight, and a
+        // request still waiting for a layout is the same motion one frame
+        // earlier: left behind, it would drag the content off the position
+        // that cancelled it.
+        self.pending_smooth_scroll = None;
+        // The position that cancelled the motion is the one to hold, so the
+        // tail is no longer owed a resumption.
+        self.resume_tail_on_arrival = false;
+    }
+
     /// Give every item of unknown height the average height of the rest as a
     /// hint. The estimate lives in the items rather than in the scrollbar's
     /// queries so that every pixel computation reads the same total: the
@@ -935,6 +1067,19 @@ impl StateInner {
         (height - bounds.size.height).max(px(0.))
     }
 
+    fn scroll_max_for_height(&self, height: Pixels) -> Pixels {
+        let padding = self.last_padding.unwrap_or_default();
+        let content_height = self
+            .scrollbar_drag_start_height
+            .unwrap_or_else(|| self.items.summary().height);
+        (content_height + padding.top + padding.bottom - height).max(px(0.))
+    }
+
+    fn pixel_scroll_top(&self, height: Pixels) -> Pixels {
+        self.scroll_top(&self.logical_scroll_top())
+            .clamp(px(0.), self.scroll_max_for_height(height))
+    }
+
     fn visible_range(
         items: &SumTree<ListItem>,
         height: Pixels,
@@ -997,6 +1142,230 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    fn set_pixel_scroll_top(
+        &mut self,
+        new_scroll_top: Pixels,
+        height: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let scroll_max = self.scroll_max_for_height(height);
+        let new_scroll_top = new_scroll_top.clamp(px(0.), scroll_max);
+        let (start, ..) =
+            self.items
+                .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
+        let scroll_top = ListOffset {
+            item_ix: start.count,
+            offset_in_item: new_scroll_top - start.height,
+        };
+
+        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+            self.set_scroll_anchor(None);
+        } else {
+            self.set_scroll_anchor(Some(scroll_top));
+        }
+
+        if let Some(handler) = self.scroll_handler.as_mut() {
+            let visible_range = Self::visible_range(&self.items, height, &scroll_top);
+            handler(
+                &ListScrollEvent {
+                    visible_range,
+                    count: self.items.summary().count,
+                    is_scrolled: self.scroll_anchor.is_some(),
+                    is_following_tail: matches!(
+                        self.follow_state,
+                        FollowState::Tail { is_following: true }
+                    ),
+                },
+                window,
+                cx,
+            );
+        }
+
+        cx.notify(current_view);
+    }
+
+    /// Move the list one frame along its wheel animation, answering with the
+    /// speed the content is travelling at so a detent arriving now can inherit
+    /// it.
+    fn advance_smooth_wheel(
+        &mut self,
+        now: Instant,
+        height: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let Some(mut motion) = self.smooth_wheel_motion.take() else {
+            return 0.;
+        };
+
+        let step = motion.advance(
+            now,
+            self.pixel_scroll_top(height).0,
+            self.scroll_max_for_height(height).0,
+        );
+        self.set_pixel_scroll_top(px(step.position), height, current_view, window, cx);
+
+        if step.finished {
+            if self.resume_tail_on_arrival {
+                self.resume_tail_on_arrival = false;
+                self.follow_state.start_following();
+            }
+        } else {
+            self.smooth_wheel_motion = Some(motion);
+            window.on_next_frame(move |_, cx| cx.notify(current_view));
+        }
+        step.velocity
+    }
+
+    /// Aim the wheel's easing at a requested offset, so a position chosen by
+    /// the application arrives the same way a scrolled one does.
+    fn start_smooth_scroll(
+        &mut self,
+        scroll_top: ListOffset,
+        now: Instant,
+        height: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.resume_tail_on_arrival = false;
+
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+        let destination = cursor.start().height + scroll_top.offset_in_item;
+        drop(cursor);
+
+        // Anywhere short of the end is a position the list has to hold, so
+        // tail following stops the same way it does for a direct scroll —
+        // otherwise the next layout snaps back past the motion.
+        if scroll_top.item_ix < self.items.summary().count {
+            self.follow_state.stop_following();
+        }
+
+        if cx.reduce_motion() {
+            self.smooth_wheel_motion = None;
+            self.set_pixel_scroll_top(destination, height, current_view, window, cx);
+            return;
+        }
+
+        let position = self.pixel_scroll_top(height).0;
+        let scroll_max = self.scroll_max_for_height(height).0;
+        match SmoothWheelMotion::start(now, position, destination.0, 0., scroll_max) {
+            SmoothWheel::Motion(motion) => {
+                self.smooth_wheel_motion = Some(motion);
+                window.on_next_frame(move |_, cx| cx.notify(current_view));
+            }
+            SmoothWheel::Jump(destination) => {
+                self.smooth_wheel_motion = None;
+                self.set_pixel_scroll_top(px(destination), height, current_view, window, cx);
+            }
+            SmoothWheel::Settled => self.smooth_wheel_motion = None,
+        }
+    }
+
+    /// Ease the content down to the live end and follow the tail from there.
+    ///
+    /// Following stops for the duration of the motion: a list still snapping
+    /// to the end on every layout would overrun the travel on its first
+    /// frame, leaving nothing to see.
+    fn start_smooth_scroll_to_end(
+        &mut self,
+        now: Instant,
+        height: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let scroll_max = self.scroll_max_for_height(height).0;
+        if cx.reduce_motion() {
+            self.smooth_wheel_motion = None;
+            self.resume_tail_on_arrival = false;
+            self.set_pixel_scroll_top(px(scroll_max), height, current_view, window, cx);
+            self.follow_state.start_following();
+            return;
+        }
+
+        self.follow_state.stop_following();
+
+        // The motion has to start from where the content actually stands, so
+        // the runway is taken by moving the content there first rather than
+        // by aiming the curve at a position the list is not showing.
+        let runway = self
+            .pixel_scroll_top(height)
+            .0
+            .max(scroll_max - height.0 * JUMP_TO_END_RUNWAY);
+        self.set_pixel_scroll_top(px(runway), height, current_view, window, cx);
+
+        match SmoothWheelMotion::start(now, runway, scroll_max, 0., scroll_max) {
+            SmoothWheel::Motion(motion) => {
+                self.smooth_wheel_motion = Some(motion);
+                self.resume_tail_on_arrival = true;
+                window.on_next_frame(move |_, cx| cx.notify(current_view));
+            }
+            SmoothWheel::Jump(destination) => {
+                self.smooth_wheel_motion = None;
+                self.set_pixel_scroll_top(px(destination), height, current_view, window, cx);
+                self.follow_state.start_following();
+            }
+            SmoothWheel::Settled => {
+                self.smooth_wheel_motion = None;
+                self.follow_state.start_following();
+            }
+        }
+    }
+
+    fn start_smooth_wheel(
+        &mut self,
+        lines: Point<f32>,
+        now: Instant,
+        height: Pixels,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.reset || lines.y == 0. {
+            return;
+        }
+        // The reader steering by hand owns where the content ends up, so a
+        // motion aimed at the end no longer takes the tail with it.
+        self.resume_tail_on_arrival = false;
+        if lines.y > 0. {
+            self.follow_state.stop_following();
+        }
+
+        let velocity = self.advance_smooth_wheel(now, height, current_view, window, cx);
+        let scroll_max = self.scroll_max_for_height(height).0;
+        let position = self.pixel_scroll_top(height).0;
+        // A detent lands past where the motion in flight is headed, not past
+        // where the content has reached, so a fast series of them accumulates.
+        let destination = self
+            .smooth_wheel_motion
+            .as_ref()
+            .map_or(position, SmoothWheelMotion::destination)
+            - lines.y * SMOOTH_WHEEL_LINE_PIXELS;
+
+        match SmoothWheelMotion::start(now, position, destination, velocity, scroll_max) {
+            SmoothWheel::Motion(motion) => {
+                self.smooth_wheel_motion = Some(motion);
+                // Wheel events arrive outside a frame, and queuing a next-frame
+                // callback does not by itself wake the demand-driven frame pump;
+                // only a clean-to-dirty transition does. Without this notify the
+                // first frame of the motion waits for some unrelated repaint, so
+                // a wheel nudge on a quiet window appears to do nothing.
+                cx.notify(current_view);
+                window.on_next_frame(move |_, cx| cx.notify(current_view));
+            }
+            SmoothWheel::Jump(destination) => {
+                self.smooth_wheel_motion = None;
+                self.set_pixel_scroll_top(px(destination), height, current_view, window, cx);
+            }
+            SmoothWheel::Settled => self.smooth_wheel_motion = None,
+        }
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1309,8 +1678,16 @@ impl StateInner {
 
         // If follow_tail mode is on but the user scrolled away
         // (is_following is false), check whether the current scroll
-        // position has returned to the bottom.
-        if !provisional && self.follow_state.has_stopped_following() {
+        // position has returned to the bottom. An active smooth wheel
+        // motion places intermediate frames within a fraction of the
+        // destination, so resuming here would snap the list back to the
+        // tail before a short scroll away from it has visibly begun;
+        // the motion's final frame settles the position, and the check
+        // runs on the frame after it ends.
+        if !provisional
+            && self.follow_state.has_stopped_following()
+            && self.smooth_wheel_motion.is_none()
+        {
             let padding = self.last_padding.unwrap_or_default();
             let total_height = self.items.summary().height + padding.top + padding.bottom;
             let scroll_offset = self.scroll_top(&scroll_top);
@@ -1634,11 +2011,8 @@ impl Element for List {
 
         let padding = content_insets(&style, bounds.size, window.rem_size());
 
-        // If the width of the list or the list content insets have changed,
-        // invalidate all cached item heights. The old heights stay behind as
-        // hints: only items near the viewport are measured again, and counting
-        // the rest as zero would collapse the scrollbar's range and make it
-        // jump as scrolling measures them one by one.
+        // Capture the previous content width before recording this frame's
+        // padding, so horizontal inset changes still trigger remeasurement.
         let last_item_width =
             state
                 .last_layout_bounds
@@ -1646,6 +2020,47 @@ impl Element for List {
                 .map(|(last_bounds, last_padding)| {
                     last_bounds.size.width - last_padding.along(Axis::Horizontal)
                 });
+        // How far the content can travel is measured against this frame's
+        // padding, before anything moves it: a caller that reserved room below
+        // the content did so in the frame it also asked to scroll, and the
+        // previous layout's padding would clamp the destination back to where
+        // the content used to end.
+        state.last_padding = Some(padding);
+
+        match state.pending_smooth_scroll.take() {
+            Some(PendingSmoothScroll::To(scroll_top)) => state.start_smooth_scroll(
+                scroll_top,
+                cx.background_executor().now(),
+                bounds.size.height,
+                window.current_view(),
+                window,
+                cx,
+            ),
+            Some(PendingSmoothScroll::ToEnd) => state.start_smooth_scroll_to_end(
+                cx.background_executor().now(),
+                bounds.size.height,
+                window.current_view(),
+                window,
+                cx,
+            ),
+            None => {}
+        }
+
+        if state.smooth_wheel_motion.is_some() {
+            state.advance_smooth_wheel(
+                cx.background_executor().now(),
+                bounds.size.height,
+                window.current_view(),
+                window,
+                cx,
+            );
+        }
+
+        // If the width of the list or the list content insets have changed,
+        // invalidate all cached item heights. The old heights stay behind as
+        // hints: only items near the viewport are measured again, and counting
+        // the rest as zero would collapse the scrollbar's range and make it
+        // jump as scrolling measures them one by one.
         if last_item_width
             .is_none_or(|width| width != bounds.size.width - padding.along(Axis::Horizontal))
         {
@@ -1673,6 +2088,7 @@ impl Element for List {
             ) {
                 Ok(layout) => break layout,
                 Err(autoscroll_request) => {
+                    state.cancel_smooth_wheel();
                     state.set_scroll_anchor(Some(autoscroll_request));
                     autoscroll = false;
                 }
@@ -1680,7 +2096,6 @@ impl Element for List {
         };
 
         state.last_layout_bounds = Some(bounds);
-        state.last_padding = Some(padding);
         ListPrepaintState { hitbox, layout }
     }
 
@@ -1708,16 +2123,25 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(
-                    &scroll_top,
-                    height,
-                    pixel_delta,
-                    current_view,
-                    window,
-                    cx,
-                )
+                let state = &mut *list_state.0.borrow_mut();
+                if (state.smooth_wheel_enabled || cx.smooth_wheel_scrolling())
+                    && !cx.reduce_motion()
+                    && let ScrollDelta::Lines(lines) = event.delta
+                {
+                    state.start_smooth_wheel(
+                        lines,
+                        cx.background_executor().now(),
+                        height,
+                        current_view,
+                        window,
+                        cx,
+                    );
+                } else {
+                    state.cancel_smooth_wheel();
+                    accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
+                    let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
+                    state.scroll(&scroll_top, height, pixel_delta, current_view, window, cx);
+                }
             }
         });
 
@@ -1813,6 +2237,7 @@ mod test {
     use gpui::{ScrollDelta, ScrollEvent};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::time::Duration;
 
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
@@ -4117,5 +4542,439 @@ mod test {
             });
         }
         assert_eq!(state.max_offset_for_scrollbar().y, exact);
+    }
+
+    struct PaddedListView(ListState, crate::Pixels);
+    impl Render for PaddedListView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            list(self.0.clone(), |_, _, _| {
+                div().h(px(20.)).w_full().into_any()
+            })
+            .w_full()
+            .h_full()
+            .pb(self.1)
+        }
+    }
+
+    fn draw_padded_list(
+        cx: &mut VisualTestContext,
+        state: &ListState,
+        height: f32,
+        padding_bottom: crate::Pixels,
+    ) {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(height)),
+            |_, cx| {
+                cx.new(|_| PaddedListView(state.clone(), padding_bottom))
+                    .into_any_element()
+            },
+        );
+    }
+
+    fn draw_test_list(cx: &mut VisualTestContext, state: &ListState, height: f32) {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(100.), px(height)),
+            |_, cx| cx.new(|_| TestListView(state.clone())).into_any_element(),
+        );
+    }
+
+    fn test_scroll_position(state: &ListState, height: f32) -> f32 {
+        state.0.borrow().pixel_scroll_top(px(height)).0
+    }
+
+    fn test_smooth_destination(state: &ListState) -> f32 {
+        state
+            .0
+            .borrow()
+            .smooth_wheel_motion
+            .as_ref()
+            .unwrap()
+            .destination()
+    }
+
+    fn test_wheel(cx: &mut VisualTestContext, delta: ScrollDelta) {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta,
+            ..Default::default()
+        });
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_matches_chromium_distance_and_duration(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(200.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert_eq!(test_scroll_position(&state, 100.), 200.);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw_test_list(cx, &state, 100.);
+        let midpoint = test_scroll_position(&state, 100.);
+        assert!((midpoint - (200. - 100. / 6.)).abs() < 0.1);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw_test_list(cx, &state, 100.);
+        assert!((test_scroll_position(&state, 100.) - (200. - 100. / 3.)).abs() < 0.1);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw_test_list(cx, &state, 100.);
+        assert_eq!(test_scroll_position(&state, 100.), 200.);
+    }
+
+    #[gpui::test]
+    fn test_smooth_scroll_to_end_slides_in_and_resumes_the_tail(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(50, crate::ListAlignment::Bottom, px(10.)).measure_all();
+        state.set_follow_mode(FollowMode::Tail);
+        draw_test_list(cx, &state, 100.);
+        assert!(state.is_following_tail());
+
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 10,
+            offset_in_item: px(0.),
+        });
+        draw_test_list(cx, &state, 100.);
+        assert_eq!(test_scroll_position(&state, 100.), 200.);
+        assert!(!state.is_following_tail());
+
+        state.scroll_to_end_smooth();
+        draw_test_list(cx, &state, 100.);
+        assert!(
+            (test_scroll_position(&state, 100.) - 850.).abs() < 0.1,
+            "the slide starts half a viewport above the end rather than 700px above it"
+        );
+        assert!(
+            !state.is_following_tail(),
+            "following while the slide runs would snap it straight to the end"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(300));
+        draw_test_list(cx, &state, 100.);
+        assert_eq!(test_scroll_position(&state, 100.), 900.);
+        assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_accumulates_unscaled_line_distance(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(50, crate::ListAlignment::Top, px(10.)).measure_all();
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(600.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!((test_smooth_destination(&state) - (600. - 100. / 3.)).abs() < 0.1);
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!((test_smooth_destination(&state) - (600. - 200. / 3.)).abs() < 0.1);
+
+        cx.executor().advance_clock(Duration::from_millis(81));
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!((test_smooth_destination(&state) - 500.).abs() < 0.1);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+        assert!((test_smooth_destination(&state) - (500. + 100. / 3.)).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_shortens_large_burst_duration(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(50, crate::ListAlignment::Top, px(10.)).measure_all();
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(800.));
+        draw_test_list(cx, &state, 100.);
+
+        for _ in 0..8 {
+            test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        }
+
+        let destination = test_smooth_destination(&state);
+        assert!((destination - (800. - 800. / 3.)).abs() < 0.1);
+        assert!(
+            state
+                .0
+                .borrow()
+                .smooth_wheel_motion
+                .as_ref()
+                .unwrap()
+                .duration()
+                < Duration::from_millis(200)
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw_test_list(cx, &state, 100.);
+        assert!((test_scroll_position(&state, 100.) - destination).abs() < 0.1);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+    }
+
+    #[gpui::test]
+    fn test_direct_input_and_positioning_cancel_smooth_wheel(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(200.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw_test_list(cx, &state, 100.);
+        let before_pixel_input = test_scroll_position(&state, 100.);
+        test_wheel(cx, ScrollDelta::Pixels(point(px(0.), px(10.))));
+        assert!((test_scroll_position(&state, 100.) - (before_pixel_input - 10.)).abs() < 0.1);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.scroll_by(px(1.));
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.scroll_to(crate::ListOffset::default());
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+        state.scroll_to_end();
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.scroll_to_reveal_item(2);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.scrollbar_drag_started();
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.set_offset_from_scrollbar(point(px(0.), px(-20.)));
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        state.reset(30);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_smooth_eases_to_the_requested_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        draw_test_list(cx, &state, 100.);
+
+        state.scroll_to_smooth(crate::ListOffset {
+            item_ix: 10,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(test_scroll_position(&state, 100.), 0.);
+
+        draw_test_list(cx, &state, 100.);
+        assert!(test_scroll_position(&state, 100.) < 200.);
+        assert_eq!(test_smooth_destination(&state), 200.);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw_test_list(cx, &state, 100.);
+        assert!((test_scroll_position(&state, 100.) - 200.).abs() < 0.1);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_smooth_measures_this_frames_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Bottom, px(10.)).measure_all();
+        draw_test_list(cx, &state, 100.);
+        state.scroll_to(crate::ListOffset::default());
+        draw_test_list(cx, &state, 100.);
+
+        state.scroll_to_smooth(crate::ListOffset {
+            item_ix: 29,
+            offset_in_item: px(0.),
+        });
+        draw_padded_list(cx, &state, 100., px(80.));
+        assert_eq!(test_smooth_destination(&state), 580.);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        draw_padded_list(cx, &state, 100., px(80.));
+        assert!((test_scroll_position(&state, 100.) - 580.).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn test_application_wide_smooth_wheel_reaches_an_unconfigured_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_smooth_wheel_scrolling(true));
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(200.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert_eq!(test_scroll_position(&state, 100.), 200.);
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw_test_list(cx, &state, 100.);
+        assert!(test_scroll_position(&state, 100.) < 200.);
+    }
+
+    #[gpui::test]
+    fn test_disabling_smooth_wheel_keeps_existing_line_behavior(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(200.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert_eq!(test_scroll_position(&state, 100.), 180.);
+
+        state.set_smooth_wheel_enabled(true);
+        state.set_smooth_wheel_enabled(true);
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw_test_list(cx, &state, 100.);
+        let stopped_at = test_scroll_position(&state, 100.);
+        state.set_smooth_wheel_enabled(false);
+        state.set_smooth_wheel_enabled(false);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw_test_list(cx, &state, 100.);
+        assert!((test_scroll_position(&state, 100.) - stopped_at).abs() < 0.1);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!((test_scroll_position(&state, 100.) - (stopped_at - 20.)).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_stops_and_resumes_tail_follow(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Bottom, px(10.)).measure_all();
+        state.set_follow_mode(FollowMode::Tail);
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        assert!(state.is_following_tail());
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!(!state.is_following_tail());
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw_test_list(cx, &state, 100.);
+        assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_from_tail_stays_scrolled_for_a_small_input(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Bottom, px(10.)).measure_all();
+        state.set_follow_mode(FollowMode::Tail);
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        assert!(state.is_following_tail());
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!(!state.is_following_tail());
+
+        for _ in 0..40 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            draw_test_list(cx, &state, 100.);
+        }
+
+        assert!(!state.is_following_tail());
+        assert!((test_scroll_position(&state, 100.) - (500. - 100. / 3.)).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_clamps_to_scroll_bounds(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+        state.set_smooth_wheel_enabled(true);
+        draw_test_list(cx, &state, 100.);
+        state.scroll_by(px(20.));
+        draw_test_list(cx, &state, 100.);
+
+        test_wheel(cx, ScrollDelta::Lines(point(0., 2.)));
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw_test_list(cx, &state, 100.);
+        assert_eq!(test_scroll_position(&state, 100.), 0.);
+        assert!(state.0.borrow().smooth_wheel_motion.is_none());
+    }
+
+    #[gpui::test]
+    fn test_smooth_wheel_rebases_after_height_change(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let first_height = Rc::new(Cell::new(20.));
+        let state = ListState::new(30, crate::ListAlignment::Top, px(10.)).measure_all();
+
+        draw_variable_height_list(cx, &state, &first_height);
+        state.scroll_by(px(200.));
+        draw_variable_height_list(cx, &state, &first_height);
+        state.set_smooth_wheel_enabled(true);
+        test_wheel(cx, ScrollDelta::Lines(point(0., 1.)));
+        assert!(
+            (state
+                .0
+                .borrow()
+                .smooth_wheel_motion
+                .as_ref()
+                .unwrap()
+                .destination()
+                - (200. - 100. / 3.))
+                .abs()
+                < 0.1
+        );
+
+        first_height.set(50.);
+        state.remeasure_items(0..1);
+        draw_variable_height_list(cx, &state, &first_height);
+        assert_eq!(test_scroll_position(&state, 100.), 230.);
+
+        draw_variable_height_list(cx, &state, &first_height);
+        assert_eq!(test_scroll_position(&state, 100.), 230.);
+        assert!(
+            (state
+                .0
+                .borrow()
+                .smooth_wheel_motion
+                .as_ref()
+                .unwrap()
+                .destination()
+                - (230. - 100. / 3.))
+                .abs()
+                < 0.1
+        );
+    }
+
+    struct VariableHeightListView {
+        state: ListState,
+        first_height: Rc<Cell<f32>>,
+    }
+
+    impl Render for VariableHeightListView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let first_height = self.first_height.clone();
+            list(self.state.clone(), move |ix, _, _| {
+                div()
+                    .h(px(if ix == 0 { first_height.get() } else { 20. }))
+                    .w_full()
+                    .into_any()
+            })
+            .w_full()
+            .h_full()
+        }
+    }
+
+    fn draw_variable_height_list(
+        cx: &mut VisualTestContext,
+        state: &ListState,
+        first_height: &Rc<Cell<f32>>,
+    ) {
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| VariableHeightListView {
+                state: state.clone(),
+                first_height: first_height.clone(),
+            })
+            .into_any_element()
+        });
     }
 }
