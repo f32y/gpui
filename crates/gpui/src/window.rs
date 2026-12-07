@@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
+    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
@@ -5865,6 +5865,55 @@ impl Window {
                 )
                 - antialias_inset,
         )
+    }
+
+    /// Replace the already-painted backdrop inside `bounds` with a Gaussian-blurred
+    /// copy of itself, rounded by `corner_radii`.
+    ///
+    /// Only content painted earlier in the frame is blurred, so this belongs before
+    /// the element's own background. `blur_radius` follows the CSS `backdrop-filter:
+    /// blur()` convention and is twice the Gaussian standard deviation. A radius at
+    /// or below zero paints nothing.
+    ///
+    /// The primitive goes into the frame currently being built, so this only
+    /// works while that frame is being painted.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        if blur_radius <= Pixels::ZERO {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let (snapped_bounds, corner_radii, sigma) = if let Some(transform) = self
+            .paint_transform
+            .filter(PaintTransform::has_geometry_transform)
+        {
+            (
+                transform.transform_bounds(bounds).scale(scale_factor),
+                corner_radii.scale(scale_factor * transform.scale),
+                (blur_radius / 2.).scale(scale_factor * transform.scale),
+            )
+        } else {
+            (
+                self.snap_bounds(bounds),
+                corner_radii.scale(scale_factor),
+                (blur_radius / 2.).scale(scale_factor),
+            )
+        };
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            sigma,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            corner_radii,
+            opacity: self.element_opacity(),
+            pad: 0,
+        });
     }
 
     /// Paint one or more quads into the scene for the next frame at the current stacking context.

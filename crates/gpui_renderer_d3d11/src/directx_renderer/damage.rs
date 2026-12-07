@@ -55,10 +55,11 @@ impl SceneDamage {
         extra: Option<&[Bounds<ScaledPixels>]>,
         viewport: Bounds<ScaledPixels>,
     ) -> FrameDamage {
-        // Keep full draws when scenes include paths, surfaces, native views,
-        // or transformed sprites whose rendered pixels can extend outside their
-        // untransformed bounds.
+        // Blur reads neighboring pixels; keep full draws when scenes include
+        // paths, backdrop blurs, surfaces, native views, or transformed sprites
+        // whose rendered pixels can extend outside their untransformed bounds.
         if !scene.paths.is_empty()
+            || !scene.backdrop_blurs.is_empty()
             || !scene.surfaces.is_empty()
             || !scene.native_views.is_empty()
             || scene
@@ -229,7 +230,7 @@ pub(super) fn select_primitives(scene: &Scene, region: Bounds<ScaledPixels>, out
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, ContentMask, Quad, ScaledPixels, Scene, point, red, size};
+    use gpui::{BackdropBlur, Bounds, ContentMask, Quad, ScaledPixels, Scene, point, red, size};
 
     use crate::directx_renderer::damage::{FrameDamage, SceneDamage, select_primitives};
 
@@ -290,6 +291,35 @@ mod tests {
         assert_eq!(
             damage.update(&scene_at(30.), None, viewport),
             FrameDamage::Full
+        );
+    }
+
+    #[test]
+    fn backdrop_blur_invalidates_partial_history_until_all_buffers_are_initialized() {
+        let viewport = bounds(0., 0., 100., 100.);
+
+        let mut damage = SceneDamage::new(3);
+
+        for _ in 0..3 {
+            damage.update(&scene_at(10.), None, viewport);
+        }
+
+        let mut blurred = scene_at(10.);
+
+        blurred.backdrop_blurs.push(BackdropBlur::default());
+
+        assert_eq!(damage.update(&blurred, None, viewport), FrameDamage::Full);
+
+        for _ in 0..3 {
+            assert_eq!(
+                damage.update(&scene_at(10.), None, viewport),
+                FrameDamage::Full
+            );
+        }
+
+        assert_eq!(
+            damage.update(&scene_at(10.), None, viewport),
+            FrameDamage::None
         );
     }
 

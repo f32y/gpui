@@ -56,6 +56,7 @@ pub struct Scene {
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
+    pub backdrop_blurs: Vec<BackdropBlur>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
@@ -76,6 +77,7 @@ impl Scene {
         self.layers.clear();
         self.paths.clear();
         self.shadows.clear();
+        self.backdrop_blurs.clear();
         self.quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
@@ -260,6 +262,9 @@ impl Scene {
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
+            Primitive::BackdropBlur(blur) => {
+                self.backdrop_blurs.push(BackdropBlur { order, ..blur })
+            }
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
             Primitive::Path(mut path) => {
                 path.order = order;
@@ -340,6 +345,7 @@ impl Scene {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.backdrop_blurs, keys, |blur| (blur.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
@@ -406,6 +412,8 @@ impl Scene {
         BatchIterator {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
+            backdrop_blurs_start: 0,
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
             quads_start: 0,
             quads_iter: self.quads.iter().peekable(),
             paths_start: 0,
@@ -487,6 +495,7 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
 )]
 pub(crate) enum PrimitiveKind {
     Shadow,
+    BackdropBlur,
     #[default]
     Quad,
     Path,
@@ -525,6 +534,7 @@ pub(crate) enum PaintOperation {
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),
+    BackdropBlur(BackdropBlur),
     Quad(Quad),
     Path(PaintedPath),
     Underline(Underline),
@@ -546,6 +556,7 @@ impl Primitive {
                 value.shape_bounds.origin += offset;
                 (&mut value.bounds, &mut value.content_mask)
             }
+            Self::BackdropBlur(value) => (&mut value.bounds, &mut value.content_mask),
             Self::Quad(value) => (&mut value.bounds, &mut value.content_mask),
             Self::Underline(value) => (&mut value.bounds, &mut value.content_mask),
             Self::MonochromeSprite(value) => (&mut value.bounds, &mut value.content_mask),
@@ -562,6 +573,7 @@ impl Primitive {
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
+            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
             Primitive::Quad(_) => PrimitiveKind::Quad,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
@@ -576,6 +588,7 @@ impl Primitive {
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
+            Primitive::BackdropBlur(blur) => &blur.bounds,
             Primitive::Quad(quad) => &quad.bounds,
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
@@ -604,6 +617,7 @@ impl Primitive {
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
+            Primitive::BackdropBlur(blur) => &blur.content_mask,
             Primitive::Quad(quad) => &quad.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
@@ -626,6 +640,8 @@ impl Primitive {
 struct BatchIterator<'a> {
     shadows_start: usize,
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
+    backdrop_blurs_start: usize,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
     quads_start: usize,
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
     paths_start: usize,
@@ -652,6 +668,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
+            ),
+            (
+                self.backdrop_blurs_iter.peek().map(|b| b.order),
+                PrimitiveKind::BackdropBlur,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
             (
@@ -709,6 +729,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 }
                 self.shadows_start = shadows_end;
                 Some(PrimitiveBatch::Shadows(shadows_start..shadows_end))
+            }
+            PrimitiveKind::BackdropBlur => {
+                let blurs_start = self.backdrop_blurs_start;
+                let mut blurs_end = blurs_start + 1;
+                self.backdrop_blurs_iter.next();
+                while self
+                    .backdrop_blurs_iter
+                    .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    blurs_end += 1;
+                }
+                self.backdrop_blurs_start = blurs_end;
+                Some(PrimitiveBatch::BackdropBlurs(blurs_start..blurs_end))
             }
             PrimitiveKind::Quad => {
                 let quads_start = self.quads_start;
@@ -860,6 +894,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 #[allow(missing_docs)]
 pub enum PrimitiveBatch {
     Shadows(Range<usize>),
+    BackdropBlurs(Range<usize>),
     Quads(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
@@ -885,6 +920,7 @@ impl PrimitiveBatch {
     pub fn label(&self) -> String {
         match self {
             Self::Shadows(range) => format!("shadows ({})", range.len()),
+            Self::BackdropBlurs(range) => format!("backdrop blurs ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
@@ -912,6 +948,32 @@ impl PrimitiveBatch {
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
+    }
+}
+
+/// A region whose already-painted backdrop is replaced by a Gaussian-blurred
+/// copy of itself. It carries no color of its own: the element paints its tint
+/// as an ordinary translucent quad on top, which lands in a later draw order
+/// because it is inserted after this primitive.
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct BackdropBlur {
+    pub order: DrawOrder,
+    /// Standard deviation of the Gaussian kernel, in scaled pixels. The kernel
+    /// is truncated at three deviations, where its remaining weight is under
+    /// half a percent and invisible in 8-bit output.
+    pub sigma: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub opacity: f32,
+    pub pad: u32,
+}
+
+impl From<BackdropBlur> for Primitive {
+    fn from(blur: BackdropBlur) -> Self {
+        Primitive::BackdropBlur(blur)
     }
 }
 

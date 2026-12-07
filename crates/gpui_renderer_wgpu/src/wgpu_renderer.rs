@@ -1506,6 +1506,9 @@ impl WgpuRendererCore {
                         instance_range(range),
                         &mut pass,
                     ),
+                    // Backdrop blur is not implemented in the wgpu renderer yet;
+                    // skipping it leaves the region unblurred instead of failing the frame.
+                    PrimitiveBatch::BackdropBlurs(_) => {}
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
                         path_tile_cursor += scene.paths[range]
