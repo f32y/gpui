@@ -6,7 +6,7 @@ use crate::{
 };
 use crate::{Empty, Window, window::PaintTransform};
 use anyhow::Result;
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashSet, TypeIdHashSet};
 use refineable::Refineable;
 use std::mem;
 use std::{
@@ -319,6 +319,11 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    accessed_globals: TypeIdHashSet,
+    /// The global generation when the subtree finished rendering. Taken
+    /// after the render so a global the subtree itself mutates while
+    /// rendering does not bust its own cache on every frame.
+    global_generation: u64,
 }
 
 struct ViewElementCacheKey {
@@ -554,11 +559,16 @@ fn prepaint_view(
                     )
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !cx.globals_changed_since(
+                        &element_state.accessed_globals,
+                        element_state.global_generation,
+                    )
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
+                    cx.extend_accessed_globals(&element_state.accessed_globals);
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
 
@@ -567,12 +577,20 @@ fn prepaint_view(
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
-                let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    let mut element = render(window, cx);
-                    element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-                    element.prepaint_at(bounds.origin, window, cx);
-                    element
-                });
+                let ((element, accessed_entities), accessed_globals) =
+                    cx.detect_accessed_globals(|cx| {
+                        cx.detect_accessed_entities(|cx| {
+                            let mut element = render(window, cx);
+                            element.layout_as_root(
+                                Size::<AvailableSpace>::from(bounds.size),
+                                window,
+                                cx,
+                            );
+                            element.prepaint_at(bounds.origin, window, cx);
+                            element
+                        })
+                    });
+                let global_generation = cx.global_generation();
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
@@ -581,6 +599,8 @@ fn prepaint_view(
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        accessed_globals,
+                        global_generation,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key: ViewElementCacheKey {
@@ -638,9 +658,13 @@ fn paint_view(
                     // redrawn on the next frame.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
-                        let ((), accessed_entities) =
-                            cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                        let (((), accessed_entities), accessed_globals) =
+                            cx.detect_accessed_globals(|cx| {
+                                cx.detect_accessed_entities(|cx| element.paint(window, cx))
+                            });
                         element_state.accessed_entities.extend(accessed_entities);
+                        element_state.accessed_globals.extend(accessed_globals);
+                        element_state.global_generation = cx.global_generation();
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.paint_transform = paint_transform;
@@ -679,4 +703,108 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, Entity, Global, StyleRefinement, TestAppContext, Window, div, prelude::*, px, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct Counter(usize);
+
+    struct Label;
+
+    impl Global for Label {}
+
+    struct Unrelated;
+
+    impl Global for Unrelated {}
+
+    struct CachedView {
+        counter: Entity<Counter>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let _ = self.counter.read(cx).0;
+            let _ = cx.global::<Label>();
+            div().size_full()
+        }
+    }
+
+    struct RootView {
+        counter: Entity<Counter>,
+        child: Entity<CachedView>,
+    }
+
+    impl Render for RootView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let _ = self.counter.read(cx).0;
+            div().size_full().child(
+                self.child
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (crate::WindowHandle<RootView>, Rc<Cell<usize>>) {
+        cx.update(|cx| {
+            cx.set_global(Label);
+            cx.set_global(Unrelated);
+        });
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(400.), px(300.)), {
+            let renders = renders.clone();
+            move |_, cx| {
+                let counter = cx.new(|_| Counter(0));
+                let child = cx.new(|_| CachedView {
+                    counter: counter.clone(),
+                    renders,
+                });
+                RootView { counter, child }
+            }
+        });
+        cx.run_until_parked();
+        (window, renders)
+    }
+
+    #[gpui::test]
+    fn test_cached_view_is_reused_when_only_its_parent_changes(cx: &mut TestAppContext) {
+        let (window, renders) = open(cx);
+        let before = renders.get();
+
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(renders.get(), before);
+    }
+
+    #[gpui::test]
+    fn test_cached_view_rerenders_only_for_globals_it_read(cx: &mut TestAppContext) {
+        let (window, renders) = open(cx);
+        let before = renders.get();
+
+        window
+            .update(cx, |_, _, cx| {
+                cx.set_global(Unrelated);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), before);
+
+        window
+            .update(cx, |_, _, cx| {
+                cx.set_global(Label);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), before + 1);
+    }
 }
