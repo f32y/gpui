@@ -259,7 +259,14 @@ impl Element for NativeViewElement {
             return;
         };
         let id = self.0.0.id;
-        let bounds = window.snap_bounds(hitbox.bounds);
+        let bounds = if let Some(transform) = window
+            .paint_transform
+            .filter(crate::window::PaintTransform::has_geometry_transform)
+        {
+            window.snap_bounds(transform.transform_bounds(hitbox.bounds))
+        } else {
+            window.snap_bounds(hitbox.bounds)
+        };
         let content_mask = window.snapped_content_mask();
         window.next_frame.scene.insert_primitive(PaintNativeView {
             order: 0,

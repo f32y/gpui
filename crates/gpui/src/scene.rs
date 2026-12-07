@@ -123,7 +123,12 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            let matrix = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = if animation.post_transform == TransformationMatrix::unit() {
+                matrix
+            } else {
+                animation.post_transform.compose(matrix)
+            };
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -1101,6 +1106,7 @@ pub(crate) struct SpriteAnimation {
     scale_factor: f32,
     base_color: Hsla,
     sprite_index: usize,
+    post_transform: TransformationMatrix,
 }
 
 impl SpriteAnimation {
@@ -1115,7 +1121,13 @@ impl SpriteAnimation {
             scale_factor,
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
+            post_transform: TransformationMatrix::unit(),
         }
+    }
+
+    pub(crate) fn with_post_transform(mut self, transform: TransformationMatrix) -> Self {
+        self.post_transform = transform;
+        self
     }
 }
 

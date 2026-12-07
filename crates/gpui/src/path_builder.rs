@@ -407,6 +407,40 @@ impl Path {
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
         crate::path_winding::bin(&self.curves, self.even_odd, scale)
     }
+
+    /// Return a copy of this path uniformly scaled and translated in logical pixels.
+    pub(crate) fn transformed(&self, scale: f32, translate: Point<Pixels>) -> Self {
+        if scale <= 0.0 {
+            return Self {
+                curves: Arc::from([]),
+                even_odd: self.even_odd,
+            };
+        }
+        if (scale - 1.0).abs() <= f32::EPSILON
+            && translate.x.0.abs() <= f32::EPSILON
+            && translate.y.0.abs() <= f32::EPSILON
+        {
+            return self.clone();
+        }
+        let tx = translate.x.0;
+        let ty = translate.y.0;
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                p0: point(curve.p0.x * scale + tx, curve.p0.y * scale + ty),
+                p1: point(curve.p1.x * scale + tx, curve.p1.y * scale + ty),
+                a: point(curve.a.x * scale, curve.a.y * scale),
+                b: point(curve.b.x * scale, curve.b.y * scale),
+                sign: curve.sign,
+                pad: 0,
+            })
+            .collect();
+        Self {
+            curves,
+            even_odd: self.even_odd,
+        }
+    }
 }
 
 /// A path's contours as monotone curves, collected by [`PathBuilder`].
