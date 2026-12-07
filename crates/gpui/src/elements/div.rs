@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use crate::smooth_scroll::SmoothWheelState;
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
@@ -23,8 +24,8 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2235,6 +2236,7 @@ pub struct Interactivity {
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) smooth_wheel: Option<Rc<RefCell<SmoothWheelState>>>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
@@ -2362,6 +2364,7 @@ impl Interactivity {
                 if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
+                    self.smooth_wheel = Some(scroll_handle_state.smooth_wheel.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
@@ -2370,6 +2373,12 @@ impl Interactivity {
                     self.scroll_offset = Some(
                         element_state
                             .scroll_offset
+                            .get_or_insert_with(Rc::default)
+                            .clone(),
+                    );
+                    self.smooth_wheel = Some(
+                        element_state
+                            .smooth_wheel
                             .get_or_insert_with(Rc::default)
                             .clone(),
                     );
@@ -2542,7 +2551,7 @@ impl Interactivity {
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Point<Pixels> {
         fn round_to_two_decimals(pixels: Pixels) -> Pixels {
             const ROUNDING_FACTOR: f32 = 100.0;
@@ -2591,6 +2600,24 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+
+            if let Some(smooth_wheel) = self.smooth_wheel.as_ref() {
+                let mut smooth_wheel = smooth_wheel.borrow_mut();
+                smooth_wheel.set_scroll_max(scroll_max);
+
+                if smooth_wheel.is_animating() {
+                    *scroll_offset = smooth_wheel.advance(
+                        cx.background_executor().now(),
+                        *scroll_offset,
+                        scroll_max,
+                    );
+
+                    if smooth_wheel.is_animating() {
+                        let current_view = window.current_view();
+                        window.on_next_frame(move |_, cx| cx.notify(current_view));
+                    }
+                }
+            }
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
@@ -3458,6 +3485,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let smooth_wheel = self.smooth_wheel.clone();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -3500,10 +3528,34 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
-                    if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                    let animate = cx.smooth_wheel_scrolling()
+                        && !cx.reduce_motion()
+                        && matches!(event.delta, ScrollDelta::Lines(_));
+
+                    match smooth_wheel.as_ref().filter(|_| animate) {
+                        Some(smooth_wheel) => {
+                            let mut smooth_wheel = smooth_wheel.borrow_mut();
+                            *scroll_offset = smooth_wheel.steer(
+                                cx.background_executor().now(),
+                                *scroll_offset,
+                                point(delta_x, delta_y),
+                            );
+
+                            if smooth_wheel.is_animating() {
+                                window.on_next_frame(move |_, cx| cx.notify(current_view));
+                            }
+                            cx.notify(current_view);
+                        }
+                        None => {
+                            if let Some(smooth_wheel) = smooth_wheel.as_ref() {
+                                smooth_wheel.borrow_mut().cancel();
+                            }
+                            scroll_offset.y += delta_y;
+                            scroll_offset.x += delta_x;
+                            if *scroll_offset != old_scroll_offset {
+                                cx.notify(current_view);
+                            }
+                        }
                     }
                 }
             });
@@ -3745,6 +3797,7 @@ pub struct InteractiveElementState {
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) smooth_wheel: Option<Rc<RefCell<SmoothWheelState>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
@@ -4348,6 +4401,7 @@ impl ScrollAnchor {
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
+    smooth_wheel: Rc<RefCell<SmoothWheelState>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
@@ -4453,6 +4507,7 @@ impl ScrollHandle {
             index: ix,
             strategy: ScrollStrategy::default(),
         });
+        state.smooth_wheel.borrow_mut().cancel();
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
@@ -4463,6 +4518,7 @@ impl ScrollHandle {
             index: ix,
             strategy: ScrollStrategy::Top,
         });
+        state.smooth_wheel.borrow_mut().cancel();
     }
 
     /// Scrolls the minimal amount to either ensure that the child is
@@ -4520,6 +4576,7 @@ impl ScrollHandle {
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
         state.scroll_to_bottom = true;
+        state.smooth_wheel.borrow_mut().cancel();
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the
@@ -4527,6 +4584,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
+        state.smooth_wheel.borrow_mut().cancel();
         *state.offset.borrow_mut() = position;
     }
 

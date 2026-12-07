@@ -1041,6 +1041,7 @@ pub struct App {
     pub(crate) restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
+    pub(crate) smooth_wheel_scrolling: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
@@ -1168,6 +1169,7 @@ impl App {
                 window_closed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
+                smooth_wheel_scrolling: false,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_renderer: None,
@@ -1526,6 +1528,17 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    /// Animate discrete wheel detents in scrollable containers and lists.
+    /// Off by default so applications choose whether wheel smoothing is active.
+    pub fn set_smooth_wheel_scrolling(&mut self, enabled: bool) {
+        self.smooth_wheel_scrolling = enabled;
+    }
+
+    /// Whether wheel scrolling in scrollable containers is animated.
+    pub fn smooth_wheel_scrolling(&self) -> bool {
+        self.smooth_wheel_scrolling
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called

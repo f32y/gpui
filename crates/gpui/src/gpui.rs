@@ -51,6 +51,7 @@ mod platform;
 mod platform_scheduler;
 mod scene;
 mod shared_uri;
+mod smooth_scroll;
 mod spring;
 mod style;
 mod styled;
