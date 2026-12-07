@@ -3583,17 +3583,28 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         let scale_factor = self.platform_window.scale_factor();
-        if self.scale_factor != scale_factor {
+        let viewport_size = self.platform_window.content_size();
+        let display_id = self.platform_window.display().map(|display| display.id());
+        let scale_changed = self.scale_factor != scale_factor;
+        let needs_refresh =
+            scale_changed || viewport_size != self.viewport_size || display_id != self.display_id;
+        if scale_changed {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = viewport_size;
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
 
-        self.refresh();
+        // A pure move changes none of scale factor, viewport size, or display,
+        // and window content is position-independent, so skip the whole-window
+        // redraw. Content updates arriving mid-move mark the invalidator dirty
+        // through their own notify path and still get drawn.
+        if needs_refresh {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()
