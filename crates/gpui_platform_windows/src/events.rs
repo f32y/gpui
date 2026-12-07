@@ -279,7 +279,13 @@ impl WindowsWindowInner {
 
         self.state.logical_size.set(new_logical_size);
         if should_resize_renderer {
-            self.state.renderer.borrow_mut().resize(device_size);
+            let mut renderer = self.state.renderer.borrow_mut();
+            renderer.resize(device_size);
+            if renderer.has_pending_invalidation() {
+                // The recovery runs on the vsync thread's awake path; make sure a
+                // parked pump wakes to perform it.
+                self.state.frame_pump.arm(&self.state.frame_request);
+            }
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1380,6 +1386,9 @@ impl WindowsWindowInner {
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        // DirectManipulation only surfaces events via per-frame polling in
+        // `draw_window`, so start the frames now.
+        self.state.frame_pump.arm(&self.state.frame_request);
         None
     }
 
@@ -1392,16 +1401,20 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // loop until the in-progress draw unwinds. Re-arm the demand-driven
+            // pump so the deferred window is invalidated again on the next vsync.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.state.frame_pump.arm(&self.state.frame_request);
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();
+        // Sustain polling frames for the whole touchpad interaction
+        // (including inertia); the flag drops when the viewport is READY.
+        if self.state.direct_manipulation.is_interacting() {
+            self.state.frame_pump.arm(&self.state.frame_request);
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {

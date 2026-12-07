@@ -86,6 +86,10 @@ pub struct WindowsWindowState {
     pub display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Demand-driven frame pump shared with the vsync thread.
+    pub frame_pump: Arc<FramePump>,
+    /// This window's armed-frame flag in the pump.
+    pub frame_request: Arc<AtomicBool>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
@@ -125,7 +129,9 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         draw_coordinator: Rc<DrawCoordinator>,
+        frame_pump: Arc<FramePump>,
     ) -> Result<Self> {
+        let frame_request = frame_pump.register(hwnd);
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
@@ -192,6 +198,8 @@ impl WindowsWindowState {
             initial_placement: Cell::new(initial_placement),
             hwnd,
             draw_coordinator,
+            frame_pump,
+            frame_request,
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
@@ -286,6 +294,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.draw_coordinator.clone(),
+            context.frame_pump.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -440,6 +449,7 @@ struct WindowCreateContext {
     windows_build_number: u32,
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
+    frame_pump: Arc<FramePump>,
     parent_hwnd: Option<HWND>,
 }
 
@@ -468,6 +478,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            frame_pump,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -553,6 +564,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            frame_pump,
             parent_hwnd,
         };
         let creation_result = unsafe {
@@ -987,6 +999,12 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.state.is_fullscreen()
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let pump = self.state.frame_pump.clone();
+        let request = self.state.frame_request.clone();
+        Some(Rc::new(move || pump.arm(&request)))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {

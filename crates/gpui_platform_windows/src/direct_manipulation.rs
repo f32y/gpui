@@ -26,6 +26,9 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// True from touchpad contact until the viewport returns to READY. While
+    /// set, the demand-driven frame pump must keep polling `update()`.
+    interacting: Rc<Cell<bool>>,
 }
 
 impl DirectManipulationHandler {
@@ -65,12 +68,14 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let interacting = Rc::new(Cell::new(false));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&interacting),
                 )
                 .into();
 
@@ -86,6 +91,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                interacting,
             })
         }
     }
@@ -101,6 +107,9 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                // Status callbacks only fire from `update()` polling, so mark
+                // the interaction here to start the polling frames.
+                self.interacting.set(true);
             }
         }
     }
@@ -113,6 +122,12 @@ impl DirectManipulationHandler {
 
     pub fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
+    }
+
+    /// True while a touchpad interaction (including inertia) is in flight and
+    /// per-frame `update()` polling must continue.
+    pub fn is_interacting(&self) -> bool {
+        self.interacting.get()
     }
 }
 
@@ -137,6 +152,7 @@ enum GestureKind {
 struct DirectManipulationEventHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
+    interacting: Rc<Cell<bool>>,
     gesture_kind: Cell<GestureKind>,
     last_scale: Cell<f32>,
     last_x_offset: Cell<f32>,
@@ -150,10 +166,12 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        interacting: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             window,
             scale_factor,
+            interacting,
             gesture_kind: Cell::new(GestureKind::None),
             last_scale: Cell::new(1.0),
             last_x_offset: Cell::new(0.0),
@@ -214,6 +232,10 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         if current == previous {
             return Ok(());
         }
+
+        // Drive the demand-driven pump: keep polling frames while the
+        // viewport is running or in inertia; stop once it is READY.
+        self.interacting.set(current != DIRECTMANIPULATION_READY);
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {

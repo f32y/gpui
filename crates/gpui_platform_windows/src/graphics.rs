@@ -33,6 +33,10 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn invalidation_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            match *self {}
+        }
+
         pub(crate) fn create_renderer(
             &self,
             _hwnd: HWND,
@@ -46,6 +50,10 @@ mod unavailable {
 
     impl GraphicsRenderer {
         pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
+            match *self {}
+        }
+
+        pub(crate) fn has_pending_invalidation(&self) -> bool {
             match *self {}
         }
 

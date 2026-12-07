@@ -56,6 +56,7 @@ impl TrackedWindow {
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    frame_pump: Arc<FramePump>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
@@ -81,6 +82,7 @@ pub struct WindowsPlatform {
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    frame_pump: Arc<FramePump>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -206,11 +208,13 @@ impl WindowsPlatform {
             rand::random::<u32>() as usize
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
+        let frame_pump = Arc::new(FramePump::new());
 
         register_platform_window_class();
         let mut context = PlatformWindowCreateContext {
             inner: None,
             raw_window_handles: Arc::downgrade(&raw_window_handles),
+            frame_pump: frame_pump.clone(),
             validation_number,
             main_sender: Some(main_sender),
             main_receiver: Some(main_receiver),
@@ -277,6 +281,7 @@ impl WindowsPlatform {
             inner,
             handle,
             raw_window_handles,
+            frame_pump,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
             headless,
@@ -333,6 +338,7 @@ impl WindowsPlatform {
             windows_build_number: self.windows_build_number,
             graphics,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            frame_pump: self.frame_pump.clone(),
         })
     }
 
@@ -449,8 +455,9 @@ impl WindowsPlatform {
                 );
             }
         });
+        let invalidate_devices = graphics.invalidation_flag();
         *self.inner.state.graphics.borrow_mut() = Some(graphics);
-        self.begin_vsync_thread(device_monitor);
+        self.begin_vsync_thread(device_monitor, invalidate_devices);
         Ok(())
     }
 
@@ -460,21 +467,37 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.frame_pump.wake();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
+    fn begin_vsync_thread(
+        &self,
+        mut device_monitor: impl FnMut() -> Result<()> + Send + 'static,
+        invalidate_devices: Arc<AtomicBool>,
+    ) {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let frame_pump = self.frame_pump.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Demand-driven pump: park with zero CPU until any window
+                    // arms a frame request, then run at vsync cadence while
+                    // demand persists.
+                    if !frame_pump.any_armed() && !invalidate_devices.load(Ordering::Acquire) {
+                        frame_pump.park();
+                        continue;
+                    }
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
@@ -486,26 +509,38 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
-                        if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
-                            unsafe {
-                                PostMessageW(
-                                    Some(hwnd.as_raw()),
-                                    WM_GPUI_PRESENTABILITY_CHANGED,
-                                    WPARAM(validation_number),
-                                    LPARAM(0),
-                                )
+                    // Clear-before-redraw: paint-time notifies arm the next
+                    // frame instead of being coalesced into this one.
+                    let armed = frame_pump.take_armed();
+                    let all_windows_guard = all_windows.read();
+                    let mut redraws = 0usize;
+                    for hwnd in armed {
+                        if let Some(tracked) = all_windows_guard
+                            .iter()
+                            .find(|window| window.as_raw() == hwnd.as_raw())
+                        {
+                            let presentable = is_window_presentable(tracked.as_raw());
+                            if tracked.presentable.swap(presentable, Ordering::Relaxed)
+                                != presentable
+                            {
+                                unsafe {
+                                    PostMessageW(
+                                        Some(tracked.as_raw()),
+                                        WM_GPUI_PRESENTABILITY_CHANGED,
+                                        WPARAM(validation_number),
+                                        LPARAM(0),
+                                    )
+                                }
+                                .log_err();
                             }
-                            .log_err();
-                        }
-                        if let Some(signal_at) = signal_at {
-                            if presentable {
-                                hwnd.frame_signal.record(signal_at, signal_source);
-                            } else {
-                                // Hidden, minimized or cloaked windows may not
-                                // paint until shown, so don't latch a signal.
-                                hwnd.frame_signal.take();
+                            if let Some(signal_at) = signal_at {
+                                if presentable {
+                                    tracked.frame_signal.record(signal_at, signal_source);
+                                } else {
+                                    // Hidden, minimized or cloaked windows may not
+                                    // paint until shown, so don't latch a signal.
+                                    tracked.frame_signal.take();
+                                }
                             }
                         }
                         unsafe {
@@ -513,6 +548,10 @@ impl WindowsPlatform {
                                 .ok()
                                 .log_err();
                         }
+                        redraws += 1;
+                    }
+                    if redraws > 0 {
+                        frame_stats::record_redraws_requested(redraws);
                     }
                 }
             })
@@ -1192,6 +1231,7 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
+            frame_pump: context.frame_pump.clone(),
             foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
             dispatcher,
             validation_number: context.validation_number,
@@ -1315,6 +1355,7 @@ impl WindowsPlatformInner {
     }
 
     pub(crate) fn unregister_window(&self, hwnd: HWND) {
+        self.frame_pump.unregister(hwnd);
         if let Some(windows) = self.raw_window_handles.upgrade() {
             windows.write().retain(|window| window.as_raw() != hwnd);
         }
@@ -1508,6 +1549,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.frame_pump.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1539,11 +1581,14 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) graphics: GraphicsSession,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Demand-driven frame pump shared with the vsync thread.
+    pub(crate) frame_pump: Arc<FramePump>,
 }
 
 struct PlatformWindowCreateContext {
     inner: Option<Result<Rc<WindowsPlatformInner>>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    frame_pump: Arc<FramePump>,
     validation_number: usize,
     main_sender: Option<PriorityQueueSender<RunnableVariant>>,
     main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,

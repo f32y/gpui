@@ -78,6 +78,11 @@ impl D3D11Session {
         Arc::ptr_eq(&self.invalidate_devices, &other.invalidate_devices)
     }
 
+    /// Shared flag set when a window requests device recovery.
+    pub fn invalidation_flag(&self) -> Arc<AtomicBool> {
+        self.invalidate_devices.clone()
+    }
+
     /// Returns a check for the frame thread. On device loss the callback receives
     /// the replacement session snapshot to install before drawing again.
     pub fn device_monitor(

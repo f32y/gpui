@@ -11,7 +11,8 @@ use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, frame_stats, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{CloseHandle, HANDLE, HWND},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -54,11 +55,13 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
             },
         },
+        System::Threading::WaitForSingleObject,
     },
     core::{HSTRING, Interface},
 };
@@ -70,6 +73,14 @@ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shade
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// Swapchain flags: the frame-latency waitable object bounds the present
+/// queue to `SetMaximumFrameLatency` frames. Must be passed identically to
+/// creation and `ResizeBuffers`.
+const SWAP_CHAIN_FLAGS: u32 = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+/// Upper bound on the pre-render latency wait; normally the handle is already
+/// signaled (frame pacing comes from the vsync thread), the timeout only
+/// keeps a compositor stall from freezing the UI thread.
+const FRAME_LATENCY_WAIT_MS: u32 = 16;
 
 /// Where a renderer's frames go.
 #[derive(Clone, Copy)]
@@ -135,6 +146,11 @@ struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     swap_chain: Option<IDXGISwapChain1>,
+    /// Flags the swapchain was created with (needed again at `ResizeBuffers`).
+    swap_chain_flags: u32,
+    /// Frame-latency waitable handle (owned; closed on drop). `None` when the
+    /// swapchain could not be created with the waitable flag or for offscreen targets.
+    frame_latency_waitable: Option<isize>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -473,6 +489,20 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        // Bound the present queue without blocking indefinitely on a stalled compositor.
+        if let Some(waitable) = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.frame_latency_waitable)
+        {
+            let timer = frame_stats::start_timer();
+            unsafe {
+                WaitForSingleObject(HANDLE(waitable as _), FRAME_LATENCY_WAIT_MS);
+            }
+            if let Some(start) = timer {
+                frame_stats::record_gpu_wait(start.elapsed());
+            }
+        }
         self.render(scene, clear_color(background_appearance))?;
         self.present()
     }
@@ -679,6 +709,11 @@ impl D3D11Renderer {
         )
     }
 
+    /// Returns whether this renderer has flagged the shared graphics session for recovery.
+    pub fn has_pending_invalidation(&self) -> bool {
+        self.invalidate_devices.load(Ordering::Acquire)
+    }
+
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
         if let Err(error) = self.try_resize(new_size) {
@@ -716,7 +751,8 @@ impl D3D11Renderer {
                         width,
                         height,
                         RENDER_TARGET_FORMAT,
-                        DXGI_SWAP_CHAIN_FLAG(0),
+                        // Must match the creation flags or the call fails.
+                        DXGI_SWAP_CHAIN_FLAG(resources.swap_chain_flags as i32),
                     )
                     .context("Failed to resize swap chain")?;
             }
@@ -1018,28 +1054,50 @@ impl DirectXResources {
         height: u32,
         target: RenderTargetKind,
     ) -> Result<Self> {
-        let swap_chain = match target {
+        let (swap_chain, swap_chain_flags, frame_latency_waitable) = match target {
             RenderTargetKind::Window {
                 hwnd,
-                disable_direct_composition: true,
-            } => Some(create_swap_chain(
-                &devices.dxgi_factory,
-                &devices.device,
-                hwnd,
-                width,
-                height,
-            )?),
-            RenderTargetKind::Window {
-                disable_direct_composition: false,
-                ..
-            } => Some(create_swap_chain_for_composition(
-                &devices.dxgi_factory,
-                &devices.device,
-                width,
-                height,
-            )?),
+                disable_direct_composition,
+            } => {
+                // Prefer a waitable swapchain (present queue bounded to one frame);
+                // fall back to a plain one if the flag is rejected.
+                let (swap_chain, swap_chain_flags) = match create_swap_chain_with_flags(
+                    devices,
+                    hwnd,
+                    width,
+                    height,
+                    disable_direct_composition,
+                    SWAP_CHAIN_FLAGS,
+                ) {
+                    Ok(swap_chain) => (swap_chain, SWAP_CHAIN_FLAGS),
+                    Err(err) => {
+                        log::warn!(
+                            "Waitable swapchain unavailable, frame latency unbounded: {err:#}"
+                        );
+                        (
+                            create_swap_chain_with_flags(
+                                devices,
+                                hwnd,
+                                width,
+                                height,
+                                disable_direct_composition,
+                                0,
+                            )?,
+                            0,
+                        )
+                    }
+                };
+                let frame_latency_waitable = if swap_chain_flags == SWAP_CHAIN_FLAGS {
+                    setup_frame_latency_waitable(&swap_chain)
+                        .context("Configuring frame latency waitable")
+                        .log_err()
+                } else {
+                    None
+                };
+                (Some(swap_chain), swap_chain_flags, frame_latency_waitable)
+            }
             #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-            RenderTargetKind::Offscreen => None,
+            RenderTargetKind::Offscreen => (None, 0, None),
         };
 
         let (
@@ -1053,6 +1111,8 @@ impl DirectXResources {
 
         Ok(Self {
             swap_chain,
+            swap_chain_flags,
+            frame_latency_waitable,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1081,6 +1141,16 @@ impl DirectXResources {
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
+    }
+}
+
+impl Drop for DirectXResources {
+    fn drop(&mut self) {
+        if let Some(handle) = self.frame_latency_waitable.take() {
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle as _));
+            }
+        }
     }
 }
 
@@ -1499,11 +1569,41 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
+/// Create the swapchain for either presentation path with the given flags.
+fn create_swap_chain_with_flags(
+    devices: &DirectXRendererDevices,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    disable_direct_composition: bool,
+    flags: u32,
+) -> Result<IDXGISwapChain1> {
+    if disable_direct_composition {
+        create_swap_chain(
+            &devices.dxgi_factory,
+            &devices.device,
+            hwnd,
+            width,
+            height,
+            flags,
+        )
+    } else {
+        create_swap_chain_for_composition(
+            &devices.dxgi_factory,
+            &devices.device,
+            width,
+            height,
+            flags,
+        )
+    }
+}
+
 fn create_swap_chain_for_composition(
     dxgi_factory: &IDXGIFactory6,
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    flags: u32,
 ) -> Result<IDXGISwapChain1> {
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1520,9 +1620,22 @@ fn create_swap_chain_for_composition(
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-        Flags: 0,
+        Flags: flags,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
+}
+
+/// Configure the frame-latency waitable object on a swapchain created with
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, returning the raw
+/// waitable handle (owned by the caller).
+fn setup_frame_latency_waitable(swap_chain: &IDXGISwapChain1) -> Result<isize> {
+    let swap_chain2: IDXGISwapChain2 = swap_chain.cast()?;
+    unsafe {
+        swap_chain2.SetMaximumFrameLatency(1)?;
+        let handle = swap_chain2.GetFrameLatencyWaitableObject();
+        anyhow::ensure!(!handle.is_invalid(), "null frame latency waitable handle");
+        Ok(handle.0 as isize)
+    }
 }
 
 fn create_swap_chain(
@@ -1531,6 +1644,7 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    flags: u32,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
@@ -1548,7 +1662,7 @@ fn create_swap_chain(
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
+        Flags: flags,
     };
     let swap_chain =
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
