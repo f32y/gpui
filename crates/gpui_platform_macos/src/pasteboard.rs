@@ -92,36 +92,42 @@ impl Pasteboard {
                 }
             }
 
-            // Next, check for a plain string.
+            // Collect plain string and any image representation together so apps
+            // that write both (for example, browsers copying an image along with
+            // its URL) preserve both entries for text editors and rich composers.
+            let mut entries = Vec::new();
+
             if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
+                entries.push(string_entry);
             }
 
-            // Finally, try the various supported image types.
             for format in ImageFormat::iter() {
-                if let Some(item) = self.read_image(format) {
-                    return Some(item);
+                if let Some(image_entry) = self.read_image_entry(format) {
+                    entries.push(image_entry);
+                    break;
                 }
+            }
+
+            if !entries.is_empty() {
+                return Some(ClipboardItem { entries });
             }
         }
 
         None
     }
 
-    fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {
+    fn read_image_entry(&self, format: ImageFormat) -> Option<ClipboardEntry> {
         let ut_type = UTType::from(format);
 
         let types = self.inner.types()?;
         if types.containsObject(ut_type.inner()) {
-            self.data_for_type(ut_type.inner()).map(|bytes| {
-                let id = hash(&bytes);
+            self.data_for_type(ut_type.inner())
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| {
+                    let id = hash(&bytes);
 
-                ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                }
-            })
+                    ClipboardEntry::Image(Image { format, bytes, id })
+                })
         } else {
             None
         }
@@ -477,6 +483,44 @@ mod tests {
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_read_string_and_image_together() {
+        let pasteboard = Pasteboard::unique();
+
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x62, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        unsafe {
+            let types_array = NSArray::from_slice(&[NSPasteboardTypeString, NSPasteboardTypePNG]);
+            pasteboard.inner.declareTypes_owner(&types_array, None);
+
+            let text_data = NSData::with_bytes(b"https://example.com/pic.png");
+            pasteboard
+                .inner
+                .setData_forType(Some(&text_data), NSPasteboardTypeString);
+
+            let img_data = NSData::with_bytes(png_bytes);
+            pasteboard
+                .inner
+                .setData_forType(Some(&img_data), NSPasteboardTypePNG);
+        }
+
+        let item = pasteboard
+            .read()
+            .expect("should read both string and image");
+        assert_eq!(item.entries.len(), 2);
+        assert_eq!(item.text().as_deref(), Some("https://example.com/pic.png"));
+        assert!(matches!(
+            &item.entries[1],
+            ClipboardEntry::Image(img) if img.format == ImageFormat::Png && img.bytes == png_bytes
+        ));
     }
 
     unsafe fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {
