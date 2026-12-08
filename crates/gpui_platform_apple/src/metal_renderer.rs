@@ -896,7 +896,7 @@ impl MetalRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_batch(
-        &self,
+        &mut self,
         scene: &Scene,
         batch: &PrimitiveBatch,
         depth_scale: f32,
