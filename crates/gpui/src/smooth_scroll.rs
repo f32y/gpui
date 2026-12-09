@@ -183,6 +183,11 @@ impl SmoothWheelState {
         self.scroll_max = scroll_max;
     }
 
+    /// Return the latest measured scroll travel limit.
+    pub(crate) fn scroll_max(&self) -> Point<Pixels> {
+        self.scroll_max
+    }
+
     /// Aim at where `delta` asks the content to end up, returning the offset
     /// held until the next frame advances it.
     pub(crate) fn steer(

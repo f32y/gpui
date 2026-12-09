@@ -3616,19 +3616,32 @@ impl Interactivity {
                                 point(delta_x, delta_y),
                             );
 
-                            if smooth_wheel.is_animating() {
+                            let animating = smooth_wheel.is_animating();
+                            if animating {
                                 window.on_next_frame(move |_, cx| cx.notify(current_view));
                             }
-                            cx.notify(current_view);
+                            if animating || *scroll_offset != old_scroll_offset {
+                                cx.notify(current_view);
+                                cx.stop_propagation();
+                            }
                         }
                         None => {
-                            if let Some(smooth_wheel) = smooth_wheel.as_ref() {
-                                smooth_wheel.borrow_mut().cancel();
+                            let scroll_max = smooth_wheel.as_ref().map(|smooth_wheel| {
+                                let mut smooth_wheel = smooth_wheel.borrow_mut();
+                                smooth_wheel.cancel();
+                                smooth_wheel.scroll_max()
+                            });
+                            let mut next_x = scroll_offset.x + delta_x;
+                            let mut next_y = scroll_offset.y + delta_y;
+                            if let Some(scroll_max) = scroll_max {
+                                next_x = next_x.clamp(-scroll_max.x, px(0.));
+                                next_y = next_y.clamp(-scroll_max.y, px(0.));
                             }
-                            scroll_offset.y += delta_y;
-                            scroll_offset.x += delta_x;
+                            scroll_offset.x = next_x;
+                            scroll_offset.y = next_y;
                             if *scroll_offset != old_scroll_offset {
                                 cx.notify(current_view);
+                                cx.stop_propagation();
                             }
                         }
                     }
@@ -6507,5 +6520,134 @@ mod tests {
         cx.simulate_mouse_down(button_pos, MouseButton::Left, Default::default());
         assert!(cx.update(|window, _| window.tooltip_bounds.is_none()));
         assert_eq!(sibling_renders.get(), sibling_before);
+    }
+
+    struct NestedScrollingView {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+        inner_content_height: Pixels,
+    }
+
+    impl Render for NestedScrollingView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1600.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("inner-scroll")
+                                .w_full()
+                                .h(px(80.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.inner)
+                                .child(div().w_full().h(self.inner_content_height)),
+                        )
+                        .child(div().w_full().h(px(1520.))),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn nested_scroll_container_consumes_wheel_until_boundary(cx: &mut TestAppContext) {
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let window = cx.add_window({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| NestedScrollingView {
+                outer,
+                inner,
+                inner_content_height: px(160.),
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        cx.refresh().unwrap();
+        assert!(outer.max_offset().y > px(0.));
+        assert!(inner.max_offset().y > px(0.));
+
+        let wheel_in_inner = |cx: &mut crate::VisualTestContext, dy: f32| {
+            cx.simulate_event(crate::ScrollEvent {
+                position: point(px(20.), px(20.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+        };
+
+        // Scrolling inside the inner container consumes the event without moving the outer scroll.
+        wheel_in_inner(&mut cx, -30.);
+        assert_eq!(inner.offset().y, px(-30.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // Reaching the inner bottom boundary still consumes that delta on the inner container.
+        wheel_in_inner(&mut cx, -100.);
+        assert_eq!(inner.offset().y, px(-80.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // Once already at the inner bottom boundary, further downward scroll chains to outer.
+        wheel_in_inner(&mut cx, -30.);
+        assert_eq!(inner.offset().y, px(-80.));
+        assert_eq!(outer.offset().y, px(-30.));
+
+        // Non-scrollable inner container lets wheel events scroll outer immediately.
+        let outer_pass = ScrollHandle::new();
+        let inner_pass = ScrollHandle::new();
+        let window_pass = cx.add_window({
+            let outer = outer_pass.clone();
+            let inner = inner_pass.clone();
+            move |_, _| NestedScrollingView {
+                outer,
+                inner,
+                inner_content_height: px(40.),
+            }
+        });
+        let mut cx_pass = crate::VisualTestContext::from_window(window_pass.into(), &mut cx);
+        cx_pass.refresh().unwrap();
+
+        wheel_in_inner(&mut cx_pass, -30.);
+        assert_eq!(inner_pass.offset().y, px(0.));
+        assert_eq!(outer_pass.offset().y, px(-30.));
+    }
+
+    #[gpui::test]
+    fn nested_smooth_wheel_scroll_isolates_outer_container(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_smooth_wheel_scrolling(true));
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let window = cx.add_window({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| NestedScrollingView {
+                outer,
+                inner,
+                inner_content_height: px(300.),
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        cx.refresh().unwrap();
+        assert!(outer.max_offset().y > px(0.));
+        assert!(inner.max_offset().y > px(0.));
+
+        cx.simulate_event(crate::ScrollEvent {
+            position: point(px(20.), px(20.)),
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+
+        for _ in 0..8 {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+
+        assert!(inner.offset().y < px(0.));
+        assert_eq!(outer.offset().y, px(0.));
     }
 }
