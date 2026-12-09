@@ -2527,6 +2527,8 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
@@ -3102,6 +3104,12 @@ impl Interactivity {
         }
 
         if let Some(element_state) = element_state {
+            let current_view = window.current_view();
+            let has_active_style = self.active_style.is_some();
+            let has_group_active_style = self.group_active_style.is_some();
+            let tracks_active_state = has_active_style || has_group_active_style;
+            let has_hover_listener = self.hover_listener.is_some();
+
             if !click_listeners.is_empty()
                 || !aux_click_listeners.is_empty()
                 || drag_listener.is_some()
@@ -3116,10 +3124,12 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
-                let clicked_state = element_state
-                    .clicked_state
-                    .get_or_insert_with(Default::default)
-                    .clone();
+                let clicked_state = tracks_active_state.then(|| {
+                    element_state
+                        .clicked_state
+                        .get_or_insert_with(Default::default)
+                        .clone()
+                });
 
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
@@ -3131,7 +3141,6 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
                         }
                     }
                 });
@@ -3146,8 +3155,16 @@ impl Interactivity {
                             if event.pressed_button.is_none()
                                 && pending_mouse_down.borrow_mut().take().is_some()
                             {
-                                *clicked_state.borrow_mut() = ElementClickedState::default();
-                                window.refresh();
+                                let mut needs_notify = has_hover_listener;
+                                if let Some(clicked_state) = &clicked_state
+                                    && clicked_state.borrow().is_clicked()
+                                {
+                                    *clicked_state.borrow_mut() = ElementClickedState::default();
+                                    needs_notify = true;
+                                }
+                                if needs_notify {
+                                    cx.notify(current_view);
+                                }
                             }
                             return;
                         }
@@ -3159,7 +3176,9 @@ impl Interactivity {
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            if let Some(clicked_state) = &clicked_state {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                            }
                             let cursor_offset = event.position - hitbox.origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
@@ -3267,7 +3286,9 @@ impl Interactivity {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
+                                if has_hover_listener {
+                                    cx.notify(current_view);
+                                }
                             } else if pending_mouse_down.is_some() {
                                 // Clear the pending mouse down event (without firing click handlers)
                                 // if the hitbox is not being hovered.
@@ -3275,7 +3296,9 @@ impl Interactivity {
                                 // immediately after being clicked.
                                 // See https://github.com/zed-industries/zed/issues/24600 for more details
                                 pending_mouse_down.take();
-                                window.refresh();
+                                if has_hover_listener {
+                                    cx.notify(current_view);
+                                }
                             }
                         }
                         // Fire click handlers during the bubble phase.
@@ -3409,62 +3432,67 @@ impl Interactivity {
                 );
             }
 
-            // We unconditionally bind both the mouse up and mouse down active state handlers
-            // Because we might not get a chance to render a frame before the mouse up event arrives.
-            let active_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .clone();
+            if tracks_active_state {
+                // We bind both the mouse up and mouse down active state handlers together
+                // because we might not get a chance to render a frame before mouse up arrives.
+                let active_state = element_state
+                    .clicked_state
+                    .get_or_insert_with(Default::default)
+                    .clone();
 
-            {
-                let active_state = active_state.clone();
-                window.on_mouse_event_with_offset(
-                    move |_: &MouseUpEvent, _, phase, window, _cx| {
-                        if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                            *active_state.borrow_mut() = ElementClickedState::default();
-                            window.refresh();
-                        }
-                    },
-                );
-            }
-
-            {
-                let active_state = active_state.clone();
-                window.on_mouse_event_with_offset(
-                    move |event: &MouseMoveEvent, _, phase, window, _cx| {
-                        if phase == DispatchPhase::Capture
-                            && event.pressed_button.is_none()
-                            && active_state.borrow().is_clicked()
-                        {
-                            *active_state.borrow_mut() = ElementClickedState::default();
-                            window.refresh();
-                        }
-                    },
-                );
-            }
-
-            {
-                let active_group_hitbox = self
-                    .group_active_style
-                    .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
-                let hitbox = hitbox.clone();
-                window.on_mouse_event_with_offset(
-                    move |_: &MouseDownEvent, _, phase, window, _cx| {
-                        if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                            let group_hovered = active_group_hitbox
-                                .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                            let element_hovered = hitbox.is_hovered(window);
-                            if group_hovered || element_hovered {
-                                *active_state.borrow_mut() = ElementClickedState {
-                                    group: group_hovered,
-                                    element: element_hovered,
-                                };
-                                window.refresh();
+                {
+                    let active_state = active_state.clone();
+                    window.on_mouse_event_with_offset(
+                        move |_: &MouseUpEvent, _, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture && active_state.borrow().is_clicked()
+                            {
+                                *active_state.borrow_mut() = ElementClickedState::default();
+                                cx.notify(current_view);
                             }
-                        }
-                    },
-                );
+                        },
+                    );
+                }
+
+                {
+                    let active_state = active_state.clone();
+                    window.on_mouse_event_with_offset(
+                        move |event: &MouseMoveEvent, _, phase, _window, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.pressed_button.is_none()
+                                && active_state.borrow().is_clicked()
+                            {
+                                *active_state.borrow_mut() = ElementClickedState::default();
+                                cx.notify(current_view);
+                            }
+                        },
+                    );
+                }
+
+                {
+                    let active_group_hitbox = self
+                        .group_active_style
+                        .as_ref()
+                        .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
+                    let hitbox = hitbox.clone();
+                    window.on_mouse_event_with_offset(
+                        move |_: &MouseDownEvent, _, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble && !window.default_prevented() {
+                                let group_hovered =
+                                    active_group_hitbox.is_some_and(|group_hitbox_id| {
+                                        group_hitbox_id.is_hovered(window)
+                                    });
+                                let element_hovered = has_active_style && hitbox.is_hovered(window);
+                                if group_hovered || element_hovered {
+                                    *active_state.borrow_mut() = ElementClickedState {
+                                        group: group_hovered,
+                                        element: element_hovered,
+                                    };
+                                    cx.notify(current_view);
+                                }
+                            }
+                        },
+                    );
+                }
             }
         }
     }
@@ -3729,11 +3757,11 @@ impl Interactivity {
             }
         }
 
-        if let Some(element_state) = element_state {
-            let clicked_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .borrow();
+        if let Some(element_state) = element_state
+            && (self.active_style.is_some() || self.group_active_style.is_some())
+            && let Some(clicked_state) = element_state.clicked_state.as_ref()
+        {
+            let clicked_state = clicked_state.borrow();
             if clicked_state.group
                 && let Some(group) = self.group_active_style.as_ref()
             {
@@ -3897,19 +3925,21 @@ pub(crate) enum ActiveTooltip {
 
 pub(crate) fn clear_active_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    current_view: EntityId,
+    cx: &mut App,
 ) {
     match active_tooltip.borrow_mut().take() {
         None => {}
         Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+        Some(ActiveTooltip::Visible { .. }) => cx.notify(current_view),
+        Some(ActiveTooltip::WaitingForHide { .. }) => cx.notify(current_view),
     }
 }
 
 pub(crate) fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    window: &mut Window,
+    current_view: EntityId,
+    cx: &mut App,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
@@ -3919,7 +3949,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
     };
     if should_clear {
         active_tooltip.borrow_mut().take();
-        window.refresh();
+        cx.notify(current_view);
     }
 }
 
@@ -3972,9 +4002,9 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+        move |_: &MouseDownEvent, _phase, window: &mut Window, cx| {
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, current_view, cx);
             }
         }
     });
@@ -3995,6 +4025,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
                         &build_tooltip,
                         &check_is_hovered_during_prepaint,
                         Some(long_press_tooltip_active.clone()),
+                        current_view,
                         window,
                         cx,
                     ) {
@@ -4006,7 +4037,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
                 TouchPhase::Ended | TouchPhase::Cancelled
                     if long_press_tooltip_active.replace(false) =>
                 {
-                    clear_active_tooltip(&active_tooltip, window);
+                    clear_active_tooltip(&active_tooltip, current_view, cx);
                     cx.stop_propagation();
                 }
                 TouchPhase::Started
@@ -4019,7 +4050,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
-        move |_: &ScrollEvent, _phase, window: &mut Window, _cx| {
+        move |_: &ScrollEvent, _phase, window: &mut Window, cx| {
             // Scrolling moves content under a still pointer, so a pending tooltip would otherwise
             // be shown over whatever element ends up beneath it.
             let is_waiting_for_show = matches!(
@@ -4029,7 +4060,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
             if is_waiting_for_show {
                 active_tooltip.borrow_mut().take();
             } else if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, current_view, cx);
             }
         }
     });
@@ -4133,6 +4164,7 @@ fn handle_tooltip_mouse_move(
                             &build_tooltip,
                             &check_is_hovered_during_prepaint,
                             None,
+                            current_view,
                             window,
                             cx,
                         );
@@ -4155,6 +4187,7 @@ fn show_tooltip(
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+    current_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4180,6 +4213,7 @@ fn show_tooltip(
                         tooltip_is_hoverable,
                         &check_is_hovered_during_prepaint,
                         tooltip_bounds,
+                        current_view,
                         window,
                         cx,
                     )
@@ -4190,7 +4224,7 @@ fn show_tooltip(
     });
     let did_show = new_tooltip.is_some();
     *active_tooltip.borrow_mut() = new_tooltip;
-    window.refresh();
+    cx.notify(current_view);
     did_show
 }
 
@@ -4202,6 +4236,7 @@ fn handle_tooltip_check_visible_and_update(
     tooltip_is_hoverable: bool,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_bounds: Bounds<Pixels>,
+    current_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -4240,7 +4275,7 @@ fn handle_tooltip_check_visible_and_update(
 
     match action {
         Action::None => {}
-        Action::Hide => clear_active_tooltip(active_tooltip, window),
+        Action::Hide => clear_active_tooltip(active_tooltip, current_view, cx),
         Action::ScheduleHide(tooltip) => {
             let delayed_hide_task = window.spawn(cx, {
                 let weak_active_tooltip = Rc::downgrade(active_tooltip);
@@ -4252,7 +4287,7 @@ fn handle_tooltip_check_visible_and_update(
                         return;
                     };
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(|_window, cx| cx.notify(current_view)).ok();
                     }
                 }
             });
@@ -6244,5 +6279,233 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_millis(300));
         draw_scrolling_view(cx, &handle);
         assert_eq!(handle.offset().y, px(-400.));
+    }
+
+    struct CachedSiblingView {
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for CachedSiblingView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full()
+        }
+    }
+
+    struct CachedClickTargetView {
+        renders: Rc<Cell<usize>>,
+        clicks: Rc<Cell<usize>>,
+        with_active_style: bool,
+        with_tooltip: bool,
+        prevent_default_on_down: bool,
+    }
+
+    impl Render for CachedClickTargetView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let clicks = self.clicks.clone();
+            let prevent_default_on_down = self.prevent_default_on_down;
+            let mut button = div()
+                .id("cached-click-button")
+                .size(px(40.))
+                .bg(crate::rgb(0x111111))
+                .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                    if prevent_default_on_down {
+                        window.prevent_default();
+                    }
+                })
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    clicks.set(clicks.get() + 1);
+                    cx.notify();
+                }));
+
+            if self.with_active_style {
+                button = button.active(|style| style.bg(crate::rgb(0x333333)));
+            }
+            if self.with_tooltip {
+                button = button.tooltip(|_, cx| cx.new(|_| crate::EmptyView).into());
+            }
+
+            div().size_full().child(button)
+        }
+    }
+
+    struct CachedClickRootView {
+        root_focus: FocusHandle,
+        input_focus: FocusHandle,
+        target: crate::Entity<CachedClickTargetView>,
+        sibling: crate::Entity<CachedSiblingView>,
+    }
+
+    impl Render for CachedClickRootView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .track_focus(&self.root_focus)
+                .child(div().track_focus(&self.input_focus).size(px(10.)))
+                .child(
+                    self.target
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(60.)).h(px(60.))),
+                )
+                .child(
+                    self.sibling
+                        .clone()
+                        .cached(StyleRefinement::default().w(px(60.)).h(px(60.))),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_cached_button_without_active_style_keeps_sibling_cache(cx: &mut TestAppContext) {
+        let target_renders = Rc::new(Cell::new(0));
+        let sibling_renders = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let target_renders = target_renders.clone();
+            let sibling_renders = sibling_renders.clone();
+            let clicks = clicks.clone();
+            move |_, cx| {
+                let root_focus = cx.focus_handle();
+                let input_focus = cx.focus_handle();
+                let target = cx.new(|_| CachedClickTargetView {
+                    renders: target_renders,
+                    clicks,
+                    with_active_style: false,
+                    with_tooltip: false,
+                    prevent_default_on_down: true,
+                });
+                let sibling = cx.new(|_| CachedSiblingView {
+                    renders: sibling_renders,
+                });
+                CachedClickRootView {
+                    root_focus,
+                    input_focus,
+                    target,
+                    sibling,
+                }
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        cx.refresh().unwrap();
+
+        let button_pos = point(px(25.), px(20.));
+        cx.simulate_mouse_move(button_pos, None, Default::default());
+
+        let target_before = target_renders.get();
+        let sibling_before = sibling_renders.get();
+
+        cx.simulate_mouse_down(button_pos, MouseButton::Left, Default::default());
+        assert_eq!(target_renders.get(), target_before);
+        assert_eq!(sibling_renders.get(), sibling_before);
+
+        cx.simulate_mouse_up(button_pos, MouseButton::Left, Default::default());
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(target_renders.get(), target_before + 1);
+        assert_eq!(sibling_renders.get(), sibling_before);
+    }
+
+    #[gpui::test]
+    fn active_style_and_prevent_default_preserve_focus_and_sibling_cache(cx: &mut TestAppContext) {
+        let target_renders = Rc::new(Cell::new(0));
+        let sibling_renders = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let input_focus_cell = Rc::new(RefCell::new(None));
+        let window = cx.add_window({
+            let sibling_renders = sibling_renders.clone();
+            let clicks = clicks.clone();
+            let input_focus_cell = input_focus_cell.clone();
+            move |window, cx| {
+                let root_focus = cx.focus_handle();
+                let input_focus = cx.focus_handle();
+                window.focus(&input_focus, cx);
+                *input_focus_cell.borrow_mut() = Some(input_focus.clone());
+                let target = cx.new(|_| CachedClickTargetView {
+                    renders: target_renders,
+                    clicks,
+                    with_active_style: true,
+                    with_tooltip: false,
+                    prevent_default_on_down: true,
+                });
+                let sibling = cx.new(|_| CachedSiblingView {
+                    renders: sibling_renders,
+                });
+                CachedClickRootView {
+                    root_focus,
+                    input_focus,
+                    target,
+                    sibling,
+                }
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        let input_focus = input_focus_cell.borrow().clone().unwrap();
+        let background = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.painted_quads().last().unwrap().background)
+        };
+
+        cx.refresh().unwrap();
+        let button_pos = point(px(25.), px(20.));
+        cx.simulate_mouse_move(button_pos, None, Default::default());
+        assert!(cx.update(|window, _| input_focus.is_focused(window)));
+
+        let sibling_before = sibling_renders.get();
+
+        cx.simulate_mouse_down(button_pos, MouseButton::Left, Default::default());
+        assert_eq!(background(&mut cx), crate::rgb(0x333333).into());
+        assert!(cx.update(|window, _| input_focus.is_focused(window)));
+        assert_eq!(sibling_renders.get(), sibling_before);
+
+        cx.simulate_mouse_up(button_pos, MouseButton::Left, Default::default());
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(background(&mut cx), crate::rgb(0x111111).into());
+        assert!(cx.update(|window, _| input_focus.is_focused(window)));
+        assert_eq!(sibling_renders.get(), sibling_before);
+    }
+
+    #[gpui::test]
+    fn tooltip_show_and_mouse_down_dismiss_keep_sibling_cache(cx: &mut TestAppContext) {
+        let target_renders = Rc::new(Cell::new(0));
+        let sibling_renders = Rc::new(Cell::new(0));
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let sibling_renders = sibling_renders.clone();
+            move |_, cx| {
+                let root_focus = cx.focus_handle();
+                let input_focus = cx.focus_handle();
+                let target = cx.new(|_| CachedClickTargetView {
+                    renders: target_renders,
+                    clicks,
+                    with_active_style: false,
+                    with_tooltip: true,
+                    prevent_default_on_down: true,
+                });
+                let sibling = cx.new(|_| CachedSiblingView {
+                    renders: sibling_renders,
+                });
+                CachedClickRootView {
+                    root_focus,
+                    input_focus,
+                    target,
+                    sibling,
+                }
+            }
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        cx.refresh().unwrap();
+
+        let button_pos = point(px(25.), px(20.));
+        cx.simulate_mouse_move(button_pos, None, Default::default());
+        let sibling_before = sibling_renders.get();
+
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.tooltip_bounds.is_some()));
+        assert_eq!(sibling_renders.get(), sibling_before);
+
+        cx.simulate_mouse_down(button_pos, MouseButton::Left, Default::default());
+        assert!(cx.update(|window, _| window.tooltip_bounds.is_none()));
+        assert_eq!(sibling_renders.get(), sibling_before);
     }
 }
