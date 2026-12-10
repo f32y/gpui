@@ -32,11 +32,11 @@ use windows::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
-                D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_DEST_ALPHA,
+                D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE,
+                D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
+                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -427,7 +427,12 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32, region: Option<RECT>) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        region: Option<RECT>,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().context("devices missing")?;
         let device_context = &devices.device_context;
@@ -787,6 +792,7 @@ impl D3D11Renderer {
     /// [`draw`](Self::draw) (which then presents) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         self.render_region(scene, clear_color, None)
     }
@@ -889,8 +895,8 @@ impl D3D11Renderer {
         path_tile_cursor: &mut usize,
         annotation: Option<&ID3DUserDefinedAnnotation>,
     ) -> Result<()> {
-        let _annotation = annotation
-            .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+        let _annotation =
+            annotation.map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
         // Quad shaders assign each quad its own depth.
         // In every other batch type, the depth is fixed to the position of the quad cursor.

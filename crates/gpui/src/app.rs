@@ -4499,7 +4499,7 @@ mod test {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
 
             // A surface the app opened for itself, never closed by the user.
-            cx.open_window(
+            cx.open_window_sync(
                 WindowOptions {
                     keeps_app_alive: false,
                     ..Default::default()
@@ -4508,7 +4508,7 @@ mod test {
             )
             .unwrap();
 
-            cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            cx.open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
                 .unwrap()
         });
 

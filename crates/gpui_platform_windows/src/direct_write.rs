@@ -2592,7 +2592,7 @@ mod tests {
             "Microsoft YaHei".to_string(),
         ]));
         let svt_id = text_system.font_id(&svt_font)?;
-        let mut svt_bold = svt_font.clone();
+        let mut svt_bold = svt_font;
         svt_bold.weight = FontWeight::BOLD;
         let svt_bold_id = text_system.font_id(&svt_bold)?;
         let text = "我是 Google 开发的 Gemini 4 Neon 大语言模型。粗体中文🚀";

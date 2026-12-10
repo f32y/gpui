@@ -7,8 +7,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use gpui_scheduler::Instant;
+use parking_lot::Mutex;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_VSYNC_INTERVAL_US: u64 = 16_667;

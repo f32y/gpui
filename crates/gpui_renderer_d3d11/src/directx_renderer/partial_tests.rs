@@ -125,7 +125,10 @@ fn partial_frames_match_full_draws_across_swap_chain_buffers() -> Result<()> {
                 devices.device_context.Begin(&full_query);
             }
 
-            reference.render(&scene, None)?;
+            reference.render(
+                &scene,
+                super::clear_color(reference.background_appearance()),
+            )?;
 
             // SAFETY: The matching Begin completed before this call.
             unsafe {

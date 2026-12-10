@@ -1662,6 +1662,7 @@ mod tests {
                 thickness: px(1.),
                 color: Some(black()),
                 wavy: false,
+                dashed: false,
             };
             let plain = DecorationRun {
                 len: GLYPHS as u32 - 1,

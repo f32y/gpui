@@ -27,7 +27,6 @@ pub(crate) use display::*;
 pub(crate) use events::*;
 pub(crate) use frame_pump::*;
 pub(crate) use graphics::system_blur_enabled;
-pub(crate) use host_backdrop::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
