@@ -737,8 +737,8 @@ fn paint_view(
                     // redrawn on the next frame.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
-                        let (((), accessed_entities), accessed_globals) =
-                            cx.detect_accessed_globals(|cx| {
+                        let (((), accessed_entities), accessed_globals) = cx
+                            .detect_accessed_globals(|cx| {
                                 cx.detect_accessed_entities(|cx| {
                                     window.with_content_mask(
                                         Some(element_state.cache_key.content_mask),

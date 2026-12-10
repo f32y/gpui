@@ -77,7 +77,7 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
                 true,
                 gpui_platform_web::WebBackendPreference::Auto,
             ))
-        },
+        }
     }
 }
 
@@ -112,7 +112,9 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
         target_os = "macos" => Ok(Some(Box::new(
             gpui_platform_macos::metal_renderer::MetalHeadlessRenderer::new()?,
         ))),
-        target_os = "linux" => Ok(Some(Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?))),
+        target_os = "linux" => Ok(Some(Box::new(
+            gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?,
+        ))),
         target_os = "windows" => Ok(Some(Box::new(
             gpui_platform_windows::D3D11HeadlessRenderer::new()?,
         ))),

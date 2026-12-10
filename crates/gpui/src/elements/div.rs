@@ -6250,18 +6250,21 @@ mod tests {
         // which is the whole difference from the unanimated path below.
         assert_eq!(handle.offset().y, px(0.));
 
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
         draw_scrolling_view(cx, &handle);
         let partway = handle.offset().y;
         assert!(partway < px(0.));
 
-        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
         draw_scrolling_view(cx, &handle);
         let arrived = handle.offset().y;
         assert!(arrived < partway);
 
         // Nothing is left in flight, so a quiet window stops being repainted.
-        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
         draw_scrolling_view(cx, &handle);
         assert_eq!(handle.offset().y, arrived);
     }
@@ -6289,7 +6292,8 @@ mod tests {
 
         // The wheel motion would have eased back towards its own destination
         // and dragged the view off the position that was just set.
-        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
         draw_scrolling_view(cx, &handle);
         assert_eq!(handle.offset().y, px(-400.));
     }
