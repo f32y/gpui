@@ -326,11 +326,11 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 shape_bounds: bounds,
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 inset: false.into(),
-                pad: 0,
+                animation: gpui::SpriteAnimationId::NONE,
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,
-                pad: 0,
+                animation: gpui::SpriteAnimationId::NONE,
                 bounds,
                 content_mask,
                 color: rectangle.color,

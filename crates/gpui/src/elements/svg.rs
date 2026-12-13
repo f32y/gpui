@@ -8,10 +8,10 @@ use std::{
 };
 
 use crate::{
-    App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
-    StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    App, Asset, Bounds, Element, GlobalElementId, Hitbox, Hsla, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Pixels, Point, Radians, Rgba, SharedString, Size,
+    SpriteAnimation, StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out,
+    ease_out_quint, heartbeat, linear, point, px, quadratic, radians, size,
 };
 use gpui_util::ResultExt;
 
@@ -409,8 +409,12 @@ impl TimedTransformation {
             .to(from.with_rotation(radians(from.rotate.0 + TAU)))
     }
 
-    fn is_animated(&self) -> bool {
+    pub(crate) fn is_animated(&self) -> bool {
         !self.period.is_zero() && self.from != self.to
+    }
+
+    pub(crate) fn from_pose(&self) -> Transformation {
+        self.from
     }
 
     /// Set the transformation at the start of each period.
@@ -528,6 +532,100 @@ impl From<Transformation> for TimedTransformation {
         Self::new(Duration::ZERO)
             .from(transformation)
             .to(transformation)
+    }
+}
+
+/// A horizontal highlight band that sweeps repeatedly across painted glyphs and
+/// sprites in the scene before every present, phase-locked to the app's shared
+/// animation clock, without re-rendering the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedColorSweep {
+    period: Duration,
+    highlight_color: Hsla,
+    band_half_width: f32,
+    peak_blend: f32,
+    min_frame_interval: Option<Duration>,
+}
+
+impl TimedColorSweep {
+    /// Create a color sweep repeating every `period` that blends glyphs toward
+    /// `highlight_color` as the highlight band passes across them.
+    pub fn new(period: Duration, highlight_color: Hsla) -> Self {
+        Self {
+            period,
+            highlight_color,
+            band_half_width: 0.24,
+            peak_blend: 0.85,
+            min_frame_interval: None,
+        }
+    }
+
+    /// Set the normalized half-width of the highlight band (default `0.24`).
+    pub fn with_band_half_width(mut self, half_width: f32) -> Self {
+        if half_width.is_finite() && half_width > 0.0 {
+            self.band_half_width = half_width;
+        }
+        self
+    }
+
+    /// Set the maximum blend ratio toward `highlight_color` at the center of the
+    /// band, clamped to `[0.0, 1.0]` (default `0.85`).
+    pub fn with_peak_blend(mut self, peak_blend: f32) -> Self {
+        if peak_blend.is_finite() {
+            self.peak_blend = peak_blend.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Present at most `max_fps` frames per second while nothing but timed scene
+    /// animations needs a frame. Values that are not finite and positive are ignored.
+    pub fn with_max_fps(mut self, max_fps: f32) -> Self {
+        if max_fps.is_finite() && max_fps > 0.0 {
+            self.min_frame_interval = Some(Duration::from_secs_f64(1.0 / max_fps as f64));
+        }
+        self
+    }
+
+    pub(crate) fn is_animated(&self) -> bool {
+        !self.period.is_zero() && self.band_half_width > 0.0 && self.peak_blend > 0.0
+    }
+
+    pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
+        self.min_frame_interval
+    }
+
+    pub(crate) fn color_at(
+        &self,
+        base_color: Hsla,
+        normalized_pos: f32,
+        elapsed: Duration,
+    ) -> Hsla {
+        let period_nanos = self.period.as_nanos();
+        if period_nanos == 0 {
+            return base_color;
+        }
+        let phase = Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64).as_secs_f32()
+            / self.period.as_secs_f32();
+        let center = -0.25 + phase * 1.5;
+        let distance = (normalized_pos - center).abs();
+        if distance >= self.band_half_width {
+            return base_color;
+        }
+        let norm = 1.0 - (distance / self.band_half_width);
+        let smooth = norm * norm * (3.0 - 2.0 * norm);
+        let t = (smooth * self.peak_blend).clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return base_color;
+        }
+        let base_rgba: Rgba = base_color.into();
+        let over_rgba: Rgba = self.highlight_color.into();
+        Rgba {
+            r: base_rgba.r + (over_rgba.r - base_rgba.r) * t,
+            g: base_rgba.g + (over_rgba.g - base_rgba.g) * t,
+            b: base_rgba.b + (over_rgba.b - base_rgba.b) * t,
+            a: base_rgba.a + (over_rgba.a - base_rgba.a) * t,
+        }
+        .into()
     }
 }
 
@@ -725,5 +823,129 @@ mod tests {
                 .child(icon().with_timed_transformation(self.spin.with_max_fps(20.)))
                 .child(icon().with_transformation(Transformation::alpha(0.5)))
         }
+    }
+
+    struct AnimatedDivView {
+        renders: Rc<Cell<usize>>,
+        transformation: TimedTransformation,
+    }
+
+    impl Render for AnimatedDivView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .size(px(120.))
+                .bg(red())
+                .text_color(red())
+                .child("pulse")
+                .with_timed_transformation(self.transformation)
+        }
+    }
+
+    #[crate::test]
+    fn test_div_timed_transformation_animates_quad_and_text_without_rerendering(
+        cx: &mut TestAppContext,
+    ) {
+        let renders = Rc::new(Cell::new(0));
+        let transformation = TimedTransformation::new(Duration::from_secs(1))
+            .from(Transformation::alpha(0.8))
+            .to(Transformation::alpha(0.2))
+            .alternate()
+            .with_max_fps(20.0);
+
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| AnimatedDivView {
+                renders,
+                transformation,
+            }
+        });
+        cx.run_until_parked();
+        let renders_before = renders.get();
+
+        cx.update(|window, _| {
+            assert_eq!(
+                window.rendered_frame.scene.animation_frame_interval(),
+                Some(Duration::from_millis(50))
+            );
+            window
+                .rendered_frame
+                .scene
+                .advance_animations(Duration::ZERO);
+            let q0 = window.rendered_frame.scene.quads[0].background.color.a;
+            assert!((q0 - 0.8).abs() < 1e-4, "quad alpha at t=0: {q0}");
+
+            window
+                .rendered_frame
+                .scene
+                .advance_animations(Duration::from_millis(500));
+            let q_mid = window.rendered_frame.scene.quads[0].background.color.a;
+            assert!((q_mid - 0.2).abs() < 1e-4, "quad alpha at t=500ms: {q_mid}");
+        });
+
+        assert_eq!(renders.get(), renders_before);
+    }
+
+    struct ShimmerDivView {
+        renders: Rc<Cell<usize>>,
+        sweep: super::TimedColorSweep,
+    }
+
+    impl Render for ShimmerDivView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .w(px(120.))
+                .h(px(24.))
+                .text_color(crate::hsla(0.0, 0.0, 0.4, 1.0))
+                .child("Working...")
+                .with_timed_color_sweep(self.sweep)
+        }
+    }
+
+    #[crate::test]
+    fn test_div_timed_color_sweep_advances_without_rerendering(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let sweep = super::TimedColorSweep::new(
+            Duration::from_millis(1800),
+            crate::hsla(0.0, 0.0, 0.95, 1.0),
+        )
+        .with_max_fps(20.0);
+
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| ShimmerDivView { renders, sweep }
+        });
+        cx.run_until_parked();
+        let renders_before = renders.get();
+
+        cx.update(|window, _| {
+            assert_eq!(
+                window.rendered_frame.scene.animation_frame_interval(),
+                Some(Duration::from_millis(50))
+            );
+            window
+                .rendered_frame
+                .scene
+                .advance_animations(Duration::from_millis(900));
+            let any_brightened = window
+                .rendered_frame
+                .scene
+                .monochrome_sprites
+                .iter()
+                .map(|s| s.color.l)
+                .chain(
+                    window
+                        .rendered_frame
+                        .scene
+                        .subpixel_sprites
+                        .iter()
+                        .map(|s| s.color.l),
+                )
+                .any(|l| l > 0.6);
+            assert!(any_brightened, "expected sweep to brighten middle glyphs");
+        });
+
+        assert_eq!(renders.get(), renders_before);
     }
 }

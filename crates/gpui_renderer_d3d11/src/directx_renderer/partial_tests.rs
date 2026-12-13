@@ -216,7 +216,7 @@ fn reused_atlas_identifiers_refresh_pixels_without_scene_changes() -> Result<()>
 
         scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             grayscale: PaddedBool32::from(false),
             opacity: 1.,
             bounds: Bounds {
@@ -293,7 +293,7 @@ fn scene_for_frame(frame: usize, tiles: &[AtlasTile]) -> Scene {
         shape_bounds: bounds(12., 12., 10., 10.),
         shape_corner_radii: Default::default(),
         inset: PaddedBool32::from(false),
-        pad: 0,
+        animation: SpriteAnimationId::NONE,
     });
 
     scene.insert_primitive(MonochromeSprite {
@@ -308,7 +308,7 @@ fn scene_for_frame(frame: usize, tiles: &[AtlasTile]) -> Scene {
 
     scene.insert_primitive(SubpixelSprite {
         order: 0,
-        pad: 0,
+        animation: SpriteAnimationId::NONE,
         bounds: bounds(13., 10., 8., 8.),
         content_mask,
         color: black(),
@@ -318,7 +318,7 @@ fn scene_for_frame(frame: usize, tiles: &[AtlasTile]) -> Scene {
 
     scene.insert_primitive(PolychromeSprite {
         order: 0,
-        pad: 0,
+        animation: SpriteAnimationId::NONE,
         bounds: bounds(15., 14., 8., 8.),
         content_mask,
         grayscale: PaddedBool32::from(false),
@@ -329,7 +329,7 @@ fn scene_for_frame(frame: usize, tiles: &[AtlasTile]) -> Scene {
 
     scene.insert_primitive(Underline {
         order: 0,
-        pad: 0,
+        animation: SpriteAnimationId::NONE,
         bounds: bounds(8., 18., 20., 3.),
         content_mask,
         color: black(),

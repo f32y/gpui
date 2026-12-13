@@ -23,10 +23,10 @@ use crate::{
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, frame_stats, point, prelude::*, px, rems, size,
-    transparent_black,
+    TimedColorSweep, TimedTransformation, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, frame_stats,
+    point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1579,6 +1579,7 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) paint_transform: Option<PaintTransform>,
+    pub(crate) timed_animation: Option<ActiveTimedAnimation>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -1649,6 +1650,20 @@ pub struct Window {
 
 /// Uniform scale, translation, and opacity applied during painting without
 /// altering layout or prepaint hitboxes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ActiveTimedAnimation {
+    Transformation {
+        transformation: TimedTransformation,
+        center: Point<Pixels>,
+        scale_factor: f32,
+    },
+    ColorSweep {
+        sweep: TimedColorSweep,
+        origin_x: ScaledPixels,
+        width: ScaledPixels,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PaintTransform {
     /// Uniform scale factor applied in `p' = p * scale + translate`.
@@ -2862,6 +2877,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             paint_transform: None,
+            timed_animation: None,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -4150,31 +4166,36 @@ impl Window {
             })
             .collect::<SmallVec<[_; 4]>>();
         if exclusions.is_empty() {
-            self.next_frame.scene.insert_primitive(underline);
+            self.insert_scene_underline(underline);
             return;
         }
         exclusions.sort_unstable_by_key(|span| span.start);
 
-        let mut paint_span = |start, end| {
-            self.next_frame.scene.insert_primitive(Underline {
-                content_mask: ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(start, bounds.top()),
-                        point(end, bounds.bottom()),
-                    ),
-                },
-                ..underline
-            });
-        };
         let mut start = bounds.left();
         for exclusion in exclusions {
             if start < exclusion.start {
-                paint_span(start, exclusion.start);
+                self.insert_scene_underline(Underline {
+                    content_mask: ContentMask {
+                        bounds: Bounds::from_corners(
+                            point(start, bounds.top()),
+                            point(exclusion.start, bounds.bottom()),
+                        ),
+                    },
+                    ..underline
+                });
             }
             start = start.max(exclusion.end);
         }
         if start < bounds.right() {
-            paint_span(start, bounds.right());
+            self.insert_scene_underline(Underline {
+                content_mask: ContentMask {
+                    bounds: Bounds::from_corners(
+                        point(start, bounds.top()),
+                        point(bounds.right(), bounds.bottom()),
+                    ),
+                },
+                ..underline
+            });
         }
     }
 
@@ -4190,7 +4211,7 @@ impl Window {
         }
         Underline {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             bounds,
             content_mask: self.snapped_content_mask(),
             color: style
@@ -5438,6 +5459,160 @@ impl Window {
         result
     }
 
+    /// Paint children under a scene-level [`TimedTransformation`] anchored at `center`.
+    ///
+    /// Primitives painted inside `f` (text glyphs, SVGs, quads, underlines, shadows, and
+    /// polychrome sprites) are animated in place inside the [`Scene`] before each present,
+    /// without re-rendering the view. If `transformation` is not animated, its starting
+    /// alpha is applied statically.
+    pub fn with_timed_transformation<R>(
+        &mut self,
+        transformation: TimedTransformation,
+        center: Point<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+
+        if !transformation.is_animated() {
+            let alpha = transformation.from_pose().alpha_factor();
+            return self.with_element_opacity(Some(alpha), f);
+        }
+
+        let previous = self.timed_animation;
+        self.timed_animation = Some(ActiveTimedAnimation::Transformation {
+            transformation,
+            center,
+            scale_factor: self.scale_factor(),
+        });
+        let result = f(self);
+        self.timed_animation = previous;
+        result
+    }
+
+    /// Paint children under a scene-level [`TimedColorSweep`] spanning `bounds`.
+    ///
+    /// Text glyphs and monochrome SVGs painted inside `f` have their colors swept across
+    /// `bounds` directly inside the [`Scene`] before each present, without re-rendering
+    /// the view.
+    pub fn with_timed_color_sweep<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        sweep: TimedColorSweep,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+
+        if !sweep.is_animated() {
+            return f(self);
+        }
+
+        let scale_factor = self.scale_factor();
+        let scaled = if let Some(transform) = self
+            .paint_transform
+            .filter(PaintTransform::has_geometry_transform)
+        {
+            transform.transform_bounds(bounds).scale(scale_factor)
+        } else {
+            bounds.scale(scale_factor)
+        };
+
+        let previous = self.timed_animation;
+        self.timed_animation = Some(ActiveTimedAnimation::ColorSweep {
+            sweep,
+            origin_x: scaled.origin.x,
+            width: scaled.size.width,
+        });
+        let result = f(self);
+        self.timed_animation = previous;
+        result
+    }
+
+    fn timed_sprite_animation_for_bounds(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+    ) -> Option<SpriteAnimation> {
+        match self.timed_animation {
+            Some(ActiveTimedAnimation::Transformation {
+                transformation,
+                center,
+                scale_factor,
+            }) => Some(SpriteAnimation::new(transformation, center, scale_factor)),
+            Some(ActiveTimedAnimation::ColorSweep {
+                sweep,
+                origin_x,
+                width,
+            }) => {
+                let normalized_pos = if width.0 > f32::EPSILON {
+                    ((bounds.center().x.0 - origin_x.0) / width.0).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                Some(SpriteAnimation::color_sweep(sweep, normalized_pos))
+            }
+            None => None,
+        }
+    }
+
+    fn insert_scene_quad(&mut self, quad: Quad) {
+        if let Some(ActiveTimedAnimation::Transformation { transformation, .. }) =
+            self.timed_animation
+        {
+            self.next_frame
+                .scene
+                .insert_animated_quad(quad, transformation);
+        } else {
+            self.next_frame.scene.insert_primitive(quad);
+        }
+    }
+
+    fn insert_scene_underline(&mut self, underline: Underline) {
+        if let Some(ActiveTimedAnimation::Transformation {
+            transformation,
+            center,
+            scale_factor,
+        }) = self.timed_animation
+        {
+            self.next_frame.scene.insert_animated_underline(
+                underline,
+                SpriteAnimation::new(transformation, center, scale_factor),
+            );
+        } else {
+            self.next_frame.scene.insert_primitive(underline);
+        }
+    }
+
+    fn insert_scene_shadow(&mut self, shadow: Shadow) {
+        if let Some(ActiveTimedAnimation::Transformation {
+            transformation,
+            center,
+            scale_factor,
+        }) = self.timed_animation
+        {
+            self.next_frame.scene.insert_animated_shadow(
+                shadow,
+                SpriteAnimation::new(transformation, center, scale_factor),
+            );
+        } else {
+            self.next_frame.scene.insert_primitive(shadow);
+        }
+    }
+
+    fn insert_scene_polychrome_sprite(&mut self, sprite: PolychromeSprite) {
+        if let Some(ActiveTimedAnimation::Transformation {
+            transformation,
+            center,
+            scale_factor,
+        }) = self.timed_animation
+        {
+            self.next_frame.scene.insert_animated_polychrome_sprite(
+                sprite,
+                SpriteAnimation::new(transformation, center, scale_factor),
+            );
+        } else {
+            self.next_frame.scene.insert_primitive(sprite);
+        }
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5795,7 +5970,7 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor * geometry_scale);
-            self.next_frame.scene.insert_primitive(Shadow {
+            self.insert_scene_shadow(Shadow {
                 order: 0,
                 blur_radius,
                 // Leave room for the tail of the blur.
@@ -5806,7 +5981,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor * geometry_scale),
                 inset: false.into(),
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
             });
         }
     }
@@ -5852,7 +6027,7 @@ impl Window {
                 Some(transform) => transform.transform_bounds(hole).scale(scale_factor),
                 None => self.cover_bounds(hole),
             };
-            self.next_frame.scene.insert_primitive(Shadow {
+            self.insert_scene_shadow(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor * geometry_scale),
                 bounds: element_bounds,
@@ -5862,7 +6037,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: hole_corner_radii.scale(scale_factor * geometry_scale),
                 inset: true.into(),
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
             });
         }
     }
@@ -6016,7 +6191,7 @@ impl Window {
         let is_rectangle =
             quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
         if has_background && is_rectangle {
-            self.next_frame.scene.insert_primitive(quad);
+            self.insert_scene_quad(quad);
             return;
         }
 
@@ -6047,12 +6222,12 @@ impl Window {
         };
 
         if inner_bounds.is_empty() {
-            self.next_frame.scene.insert_primitive(strip_quad);
+            self.insert_scene_quad(strip_quad);
             return;
         }
 
         if has_background {
-            self.next_frame.scene.insert_primitive(Quad {
+            self.insert_scene_quad(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&inner_bounds),
                 },
@@ -6086,7 +6261,7 @@ impl Window {
         ];
 
         for strip in strips {
-            self.next_frame.scene.insert_primitive(Quad {
+            self.insert_scene_quad(Quad {
                 content_mask: ContentMask {
                     bounds: quad.content_mask.bounds.intersect(&strip),
                 },
@@ -6201,9 +6376,9 @@ impl Window {
         }
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(Underline {
+        self.insert_scene_underline(Underline {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             bounds,
             content_mask: self.snapped_content_mask(),
             thickness,
@@ -6282,34 +6457,60 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
+            let mut animation = self.timed_sprite_animation_for_bounds(bounds);
+            let mut transformation = TransformationMatrix::unit();
             if let Some(transform) = self
                 .paint_transform
                 .filter(PaintTransform::has_geometry_transform)
             {
-                bounds = transform.transform_scaled_bounds(bounds, scale_factor);
+                if animation
+                    .as_ref()
+                    .is_some_and(|anim| !anim.is_translation_invariant())
+                {
+                    let paint_matrix = transform.to_matrix(scale_factor);
+                    transformation = paint_matrix;
+                    animation = animation.map(|anim| anim.with_post_transform(paint_matrix));
+                } else {
+                    bounds = transform.transform_scaled_bounds(bounds, scale_factor);
+                    animation = self.timed_sprite_animation_for_bounds(bounds);
+                }
             }
             let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
+                let sprite = SubpixelSprite {
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
-                });
+                    transformation,
+                };
+                match animation {
+                    Some(animation) => self
+                        .next_frame
+                        .scene
+                        .insert_animated_subpixel_sprite(sprite, animation),
+                    None => self.next_frame.scene.insert_primitive(sprite),
+                }
+            } else {
+                let sprite = MonochromeSprite {
+                    order: 0,
+                    animation: SpriteAnimationId::NONE,
+                    bounds,
+                    content_mask,
+                    color: color.opacity(element_opacity),
+                    tile,
+                    transformation,
+                };
+                match animation {
+                    Some(animation) => self
+                        .next_frame
+                        .scene
+                        .insert_animated_sprite(sprite, animation),
+                    None => self.next_frame.scene.insert_primitive(sprite),
+                }
             }
         }
         Ok(())
@@ -6401,9 +6602,9 @@ impl Window {
             let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
-            self.next_frame.scene.insert_primitive(PolychromeSprite {
+            self.insert_scene_polychrome_sprite(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -6482,18 +6683,26 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
         let mut transformation = transformation;
-        let mut animation = animation;
+        let mut animation =
+            animation.or_else(|| self.timed_sprite_animation_for_bounds(final_bounds));
         if let Some(transform) = self
             .paint_transform
             .filter(PaintTransform::has_geometry_transform)
         {
             let scale_factor = self.scale_factor();
-            if animation.is_some() || transformation != TransformationMatrix::unit() {
+            if animation
+                .as_ref()
+                .is_some_and(|anim| !anim.is_translation_invariant())
+                || transformation != TransformationMatrix::unit()
+            {
                 let paint_matrix = transform.to_matrix(scale_factor);
                 transformation = paint_matrix.compose(transformation);
                 animation = animation.map(|anim| anim.with_post_transform(paint_matrix));
             } else {
                 final_bounds = transform.transform_scaled_bounds(final_bounds, scale_factor);
+                if animation.is_some() {
+                    animation = self.timed_sprite_animation_for_bounds(final_bounds);
+                }
             }
         }
 
@@ -6642,9 +6851,9 @@ impl Window {
         };
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        self.insert_scene_polychrome_sprite(PolychromeSprite {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

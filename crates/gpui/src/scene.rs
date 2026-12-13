@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedColorSweep,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -66,6 +66,7 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    quad_animations: Vec<QuadAnimation>,
 }
 
 #[expect(missing_docs)]
@@ -86,10 +87,11 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.quad_animations.clear();
     }
 
-    /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
-    /// sprite's color is taken as its color before the animation's alpha.
+    /// Inserts a monochrome sprite that [`Self::advance_animations`] keeps moving.
+    /// The sprite's color is taken as its color before the animation's alpha or sweep.
     pub(crate) fn insert_animated_sprite(
         &mut self,
         mut sprite: MonochromeSprite,
@@ -102,11 +104,111 @@ impl Scene {
         }
     }
 
+    /// Inserts a subpixel sprite that [`Self::advance_animations`] keeps moving or sweeping.
+    pub(crate) fn insert_animated_subpixel_sprite(
+        &mut self,
+        mut sprite: SubpixelSprite,
+        mut animation: SpriteAnimation,
+    ) {
+        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        animation.base_color = sprite.color;
+        if self.try_insert_primitive(sprite.into()) {
+            self.animations.push(animation);
+        }
+    }
+
+    /// Inserts a polychrome sprite whose opacity [`Self::advance_animations`] animates.
+    pub(crate) fn insert_animated_polychrome_sprite(
+        &mut self,
+        mut sprite: PolychromeSprite,
+        mut animation: SpriteAnimation,
+    ) {
+        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        animation.base_opacity = sprite.opacity;
+        if self.try_insert_primitive(sprite.into()) {
+            self.animations.push(animation);
+        }
+    }
+
+    /// Inserts an underline whose alpha [`Self::advance_animations`] animates.
+    pub(crate) fn insert_animated_underline(
+        &mut self,
+        mut underline: Underline,
+        mut animation: SpriteAnimation,
+    ) {
+        underline.animation = SpriteAnimationId(self.animations.len() as u32);
+        animation.base_color = underline.color;
+        if self.try_insert_primitive(underline.into()) {
+            self.animations.push(animation);
+        }
+    }
+
+    /// Inserts a shadow whose alpha [`Self::advance_animations`] animates.
+    pub(crate) fn insert_animated_shadow(
+        &mut self,
+        mut shadow: Shadow,
+        mut animation: SpriteAnimation,
+    ) {
+        shadow.animation = SpriteAnimationId(self.animations.len() as u32);
+        animation.base_color = shadow.color;
+        if self.try_insert_primitive(shadow.into()) {
+            self.animations.push(animation);
+        }
+    }
+
+    /// Inserts a quad whose background and border alpha [`Self::advance_animations`] animates
+    /// without altering the GPU-facing `Quad` instance layout.
+    pub(crate) fn insert_animated_quad(&mut self, quad: Quad, transformation: TimedTransformation) {
+        let primitive = Primitive::Quad(quad);
+        let clipped_bounds = primitive.clipped_bounds();
+        if clipped_bounds.is_empty() {
+            return;
+        }
+
+        let anim_idx = self.quad_animations.len();
+        let mut animation = QuadAnimation {
+            transformation,
+            base_background: quad.background,
+            base_border_color: quad.border_color,
+            quad_index: usize::MAX,
+        };
+
+        let kind = PrimitiveKind::Quad;
+        if let Some(&layer) = self.layer_stack.last()
+            && let Some(layer) = self.layers.get_mut(layer)
+        {
+            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.max_kind = layer.max_kind.max(kind);
+            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+            let index = self.paint_operations.len();
+            match layer.primitives.last_mut() {
+                Some(range) if range.end == index => range.end += 1,
+                _ => layer.primitives.push(index..index + 1),
+            }
+        } else {
+            let order = self
+                .primitive_bounds
+                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            animation.quad_index = self.quads.len();
+            self.quads.push(Quad { order, ..quad });
+        }
+
+        self.quad_animations.push(animation);
+        self.paint_operations
+            .push(PaintOperation::AnimatedQuad(quad, anim_idx as u32));
+    }
+
     /// How long the window may wait between presents of this scene while only
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
-        self.animations
+        let sprite_min = self
+            .animations
+            .iter()
+            .map(|animation| animation.min_frame_interval().unwrap_or_default())
+            .min();
+        let quad_min = self
+            .quad_animations
             .iter()
             .map(|animation| {
                 animation
@@ -114,24 +216,125 @@ impl Scene {
                     .min_frame_interval()
                     .unwrap_or_default()
             })
-            .min()
+            .min();
+        match (sprite_min, quad_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
-    /// Moves every animated sprite to its pose at `elapsed` time on the app's
-    /// synced animation clock, without the scene being rebuilt.
+    /// Moves every animated primitive to its pose/color at `elapsed` time on the
+    /// app's synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
         for animation in &self.animations {
-            let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
+            match (animation.kind, animation.target) {
+                (
+                    SpriteAnimationKind::Transformation {
+                        transformation,
+                        center,
+                        scale_factor,
+                        post_transform,
+                    },
+                    AnimatedPrimitiveTarget::MonochromeSprite(index),
+                ) => {
+                    let Some(sprite) = self.monochrome_sprites.get_mut(index) else {
+                        continue;
+                    };
+                    let pose = transformation.at(elapsed);
+                    let matrix = pose.into_matrix(center, scale_factor);
+                    sprite.transformation = if post_transform == TransformationMatrix::unit() {
+                        matrix
+                    } else {
+                        post_transform.compose(matrix)
+                    };
+                    sprite.color = animation.base_color.opacity(pose.alpha_factor());
+                }
+                (
+                    SpriteAnimationKind::Transformation {
+                        transformation,
+                        center,
+                        scale_factor,
+                        post_transform,
+                    },
+                    AnimatedPrimitiveTarget::SubpixelSprite(index),
+                ) => {
+                    let Some(sprite) = self.subpixel_sprites.get_mut(index) else {
+                        continue;
+                    };
+                    let pose = transformation.at(elapsed);
+                    let matrix = pose.into_matrix(center, scale_factor);
+                    sprite.transformation = if post_transform == TransformationMatrix::unit() {
+                        matrix
+                    } else {
+                        post_transform.compose(matrix)
+                    };
+                    sprite.color = animation.base_color.opacity(pose.alpha_factor());
+                }
+                (
+                    SpriteAnimationKind::Transformation { transformation, .. },
+                    AnimatedPrimitiveTarget::PolychromeSprite(index),
+                ) => {
+                    let Some(sprite) = self.polychrome_sprites.get_mut(index) else {
+                        continue;
+                    };
+                    let pose = transformation.at(elapsed);
+                    sprite.opacity = animation.base_opacity * pose.alpha_factor();
+                }
+                (
+                    SpriteAnimationKind::Transformation { transformation, .. },
+                    AnimatedPrimitiveTarget::Underline(index),
+                ) => {
+                    let Some(underline) = self.underlines.get_mut(index) else {
+                        continue;
+                    };
+                    let pose = transformation.at(elapsed);
+                    underline.color = animation.base_color.opacity(pose.alpha_factor());
+                }
+                (
+                    SpriteAnimationKind::Transformation { transformation, .. },
+                    AnimatedPrimitiveTarget::Shadow(index),
+                ) => {
+                    let Some(shadow) = self.shadows.get_mut(index) else {
+                        continue;
+                    };
+                    let pose = transformation.at(elapsed);
+                    shadow.color = animation.base_color.opacity(pose.alpha_factor());
+                }
+                (
+                    SpriteAnimationKind::ColorSweep {
+                        sweep,
+                        normalized_pos,
+                    },
+                    AnimatedPrimitiveTarget::MonochromeSprite(index),
+                ) => {
+                    let Some(sprite) = self.monochrome_sprites.get_mut(index) else {
+                        continue;
+                    };
+                    sprite.color = sweep.color_at(animation.base_color, normalized_pos, elapsed);
+                }
+                (
+                    SpriteAnimationKind::ColorSweep {
+                        sweep,
+                        normalized_pos,
+                    },
+                    AnimatedPrimitiveTarget::SubpixelSprite(index),
+                ) => {
+                    let Some(sprite) = self.subpixel_sprites.get_mut(index) else {
+                        continue;
+                    };
+                    sprite.color = sweep.color_at(animation.base_color, normalized_pos, elapsed);
+                }
+                _ => {}
+            }
+        }
+
+        for animation in &self.quad_animations {
+            let Some(quad) = self.quads.get_mut(animation.quad_index) else {
                 continue;
             };
-            let pose = animation.transformation.at(elapsed);
-            let matrix = pose.into_matrix(animation.center, animation.scale_factor);
-            sprite.transformation = if animation.post_transform == TransformationMatrix::unit() {
-                matrix
-            } else {
-                animation.post_transform.compose(matrix)
-            };
-            sprite.color = animation.base_color.opacity(pose.alpha_factor());
+            let alpha = animation.transformation.at(elapsed).alpha_factor();
+            quad.background = animation.base_background.opacity(alpha);
+            quad.border_color = animation.base_border_color.opacity(alpha);
         }
     }
 
@@ -173,9 +376,21 @@ impl Scene {
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+            match &self.paint_operations[index] {
+                PaintOperation::Primitive(primitive) => {
+                    let primitive = primitive.clone();
+                    self.push_primitive(primitive, order);
+                }
+                PaintOperation::AnimatedQuad(quad, anim_idx) => {
+                    let quad = *quad;
+                    let anim_idx = *anim_idx as usize;
+                    let quad_index = self.quads.len();
+                    self.quads.push(Quad { order, ..quad });
+                    if let Some(anim) = self.quad_animations.get_mut(anim_idx) {
+                        anim.quad_index = quad_index;
+                    }
+                }
+                PaintOperation::StartLayer | PaintOperation::EndLayer => {}
             }
         }
     }
@@ -189,28 +404,31 @@ impl Scene {
     fn insert_layer_around_native_views(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
-                continue;
+            let (primitive, quad_anim_idx) = match &self.paint_operations[index] {
+                PaintOperation::Primitive(primitive) => (primitive.clone(), None),
+                PaintOperation::AnimatedQuad(quad, anim_idx) => {
+                    (Primitive::Quad(*quad), Some(*anim_idx as usize))
+                }
+                PaintOperation::StartLayer | PaintOperation::EndLayer => continue,
             };
-            let primitive = primitive.clone();
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(std::mem::take(&mut part));
-                self.insert_layer_part(vec![primitive]);
+                self.insert_layer_part(vec![(primitive, None)]);
             } else {
-                part.push(primitive);
+                part.push((primitive, quad_anim_idx));
             }
         }
         self.insert_layer_part(part);
     }
 
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
-        let Some(first) = primitives.first() else {
+    fn insert_layer_part(&mut self, primitives: Vec<(Primitive, Option<usize>)>) {
+        let Some((first, _)) = primitives.first() else {
             return;
         };
         let mut bounds = first.clipped_bounds();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
+        for (primitive, _) in &primitives {
             let kind = primitive.kind();
             bounds = bounds.join(&primitive.clipped_bounds());
             max_kind = max_kind.max(kind);
@@ -219,8 +437,16 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
-            self.push_primitive(primitive, order);
+        for (primitive, quad_anim_idx) in primitives {
+            if let (Primitive::Quad(quad), Some(anim_idx)) = (&primitive, quad_anim_idx) {
+                let quad_index = self.quads.len();
+                self.quads.push(Quad { order, ..*quad });
+                if let Some(anim) = self.quad_animations.get_mut(anim_idx) {
+                    anim.quad_index = quad_index;
+                }
+            } else {
+                self.push_primitive(primitive, order);
+            }
         }
     }
 
@@ -303,12 +529,31 @@ impl Scene {
             .all(|operation| match operation {
                 PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) => {
                     sprite.transformation == TransformationMatrix::unit()
-                        && sprite.animation == SpriteAnimationId::NONE
+                        && (sprite.animation == SpriteAnimationId::NONE
+                            || self
+                                .animations
+                                .get(sprite.animation.0 as usize)
+                                .is_some_and(SpriteAnimation::is_translation_invariant))
                 }
                 PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => {
                     sprite.transformation == TransformationMatrix::unit()
+                        && (sprite.animation == SpriteAnimationId::NONE
+                            || self
+                                .animations
+                                .get(sprite.animation.0 as usize)
+                                .is_some_and(SpriteAnimation::is_translation_invariant))
                 }
-                PaintOperation::Primitive(Primitive::Path(_))
+                PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => {
+                    sprite.animation == SpriteAnimationId::NONE
+                }
+                PaintOperation::Primitive(Primitive::Underline(underline)) => {
+                    underline.animation == SpriteAnimationId::NONE
+                }
+                PaintOperation::Primitive(Primitive::Shadow(shadow)) => {
+                    shadow.animation == SpriteAnimationId::NONE
+                }
+                PaintOperation::AnimatedQuad(_, _)
+                | PaintOperation::Primitive(Primitive::Path(_))
                 | PaintOperation::Primitive(Primitive::NativeView(_)) => false,
                 _ => true,
             })
@@ -324,13 +569,94 @@ impl Scene {
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
-                        && let Some(animation) =
-                            prev_scene.animations.get(sprite.animation.0 as usize)
-                    {
-                        self.insert_animated_sprite(*sprite, *animation);
+                    match primitive {
+                        Primitive::MonochromeSprite(sprite)
+                            if sprite.animation != SpriteAnimationId::NONE =>
+                        {
+                            if let Some(animation) =
+                                prev_scene.animations.get(sprite.animation.0 as usize)
+                            {
+                                let mut sprite = *sprite;
+                                if offset != Point::default() {
+                                    sprite.bounds.origin += offset;
+                                    sprite.content_mask.bounds.origin += offset;
+                                }
+                                self.insert_animated_sprite(sprite, *animation);
+                            } else {
+                                let mut primitive = primitive.clone();
+                                primitive.translate(offset);
+                                self.insert_primitive(primitive);
+                            }
+                        }
+                        Primitive::SubpixelSprite(sprite)
+                            if sprite.animation != SpriteAnimationId::NONE =>
+                        {
+                            if let Some(animation) =
+                                prev_scene.animations.get(sprite.animation.0 as usize)
+                            {
+                                let mut sprite = *sprite;
+                                if offset != Point::default() {
+                                    sprite.bounds.origin += offset;
+                                    sprite.content_mask.bounds.origin += offset;
+                                }
+                                self.insert_animated_subpixel_sprite(sprite, *animation);
+                            } else {
+                                let mut primitive = primitive.clone();
+                                primitive.translate(offset);
+                                self.insert_primitive(primitive);
+                            }
+                        }
+                        Primitive::PolychromeSprite(sprite)
+                            if sprite.animation != SpriteAnimationId::NONE =>
+                        {
+                            if let Some(animation) =
+                                prev_scene.animations.get(sprite.animation.0 as usize)
+                            {
+                                self.insert_animated_polychrome_sprite(*sprite, *animation);
+                            } else {
+                                let mut primitive = primitive.clone();
+                                primitive.translate(offset);
+                                self.insert_primitive(primitive);
+                            }
+                        }
+                        Primitive::Underline(underline)
+                            if underline.animation != SpriteAnimationId::NONE =>
+                        {
+                            if let Some(animation) =
+                                prev_scene.animations.get(underline.animation.0 as usize)
+                            {
+                                self.insert_animated_underline(*underline, *animation);
+                            } else {
+                                let mut primitive = primitive.clone();
+                                primitive.translate(offset);
+                                self.insert_primitive(primitive);
+                            }
+                        }
+                        Primitive::Shadow(shadow)
+                            if shadow.animation != SpriteAnimationId::NONE =>
+                        {
+                            if let Some(animation) =
+                                prev_scene.animations.get(shadow.animation.0 as usize)
+                            {
+                                self.insert_animated_shadow(*shadow, *animation);
+                            } else {
+                                let mut primitive = primitive.clone();
+                                primitive.translate(offset);
+                                self.insert_primitive(primitive);
+                            }
+                        }
+                        _ => {
+                            let mut primitive = primitive.clone();
+                            primitive.translate(offset);
+                            self.insert_primitive(primitive);
+                        }
+                    }
+                }
+                PaintOperation::AnimatedQuad(quad, anim_idx) => {
+                    if let Some(anim) = prev_scene.quad_animations.get(*anim_idx as usize) {
+                        self.insert_animated_quad(*quad, anim.transformation);
                     } else {
-                        let mut primitive = primitive.clone();
+                        let mut primitive = Primitive::Quad(*quad);
                         primitive.translate(offset);
                         self.insert_primitive(primitive);
                     }
@@ -346,7 +672,22 @@ impl Scene {
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.backdrop_blurs, keys, |blur| (blur.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        if self.quad_animations.is_empty() {
+            sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        } else {
+            let mut indexed: Vec<(usize, Quad)> = self.quads.drain(..).enumerate().collect();
+            indexed.sort_by_key(|(_, quad)| quad.order);
+            let mut old_to_new = vec![usize::MAX; indexed.len()];
+            for (new_idx, (old_idx, quad)) in indexed.into_iter().enumerate() {
+                old_to_new[old_idx] = new_idx;
+                self.quads.push(quad);
+            }
+            for anim in &mut self.quad_animations {
+                if let Some(&new_idx) = old_to_new.get(anim.quad_index) {
+                    anim.quad_index = new_idx;
+                }
+            }
+        }
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
         sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
@@ -363,11 +704,31 @@ impl Scene {
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
 
-        // Sorting moved the sprites, so animations learn where theirs ended up.
+        // Sorting moved primitives, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
-                    animation.sprite_index = index;
+                    animation.target = AnimatedPrimitiveTarget::MonochromeSprite(index);
+                }
+            }
+            for (index, sprite) in self.subpixel_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.target = AnimatedPrimitiveTarget::SubpixelSprite(index);
+                }
+            }
+            for (index, sprite) in self.polychrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.target = AnimatedPrimitiveTarget::PolychromeSprite(index);
+                }
+            }
+            for (index, underline) in self.underlines.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(underline.animation.0 as usize) {
+                    animation.target = AnimatedPrimitiveTarget::Underline(index);
+                }
+            }
+            for (index, shadow) in self.shadows.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(shadow.animation.0 as usize) {
+                    animation.target = AnimatedPrimitiveTarget::Shadow(index);
                 }
             }
         }
@@ -526,6 +887,7 @@ impl PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    AnimatedQuad(Quad, u32),
     StartLayer,
     EndLayer,
 }
@@ -1002,7 +1364,7 @@ impl From<Quad> for Primitive {
 #[expect(missing_docs)]
 pub struct Underline {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    pub animation: SpriteAnimationId,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
@@ -1029,7 +1391,7 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    pub animation: SpriteAnimationId,
 }
 
 impl From<Shadow> for Primitive {
@@ -1209,16 +1571,38 @@ impl Default for SpriteAnimationId {
     }
 }
 
-/// A [`TimedTransformation`] the window applies to a sprite right before
-/// every present, so the scene can be presented again without being redrawn.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum SpriteAnimationKind {
+    Transformation {
+        transformation: TimedTransformation,
+        center: Point<Pixels>,
+        scale_factor: f32,
+        post_transform: TransformationMatrix,
+    },
+    ColorSweep {
+        sweep: TimedColorSweep,
+        normalized_pos: f32,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum AnimatedPrimitiveTarget {
+    None,
+    MonochromeSprite(usize),
+    SubpixelSprite(usize),
+    PolychromeSprite(usize),
+    Underline(usize),
+    Shadow(usize),
+}
+
+/// A timed animation the window applies to a sprite, underline, or shadow right
+/// before every present, so the scene can be presented again without being redrawn.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct SpriteAnimation {
-    transformation: TimedTransformation,
-    center: Point<Pixels>,
-    scale_factor: f32,
+    kind: SpriteAnimationKind,
     base_color: Hsla,
-    sprite_index: usize,
-    post_transform: TransformationMatrix,
+    base_opacity: f32,
+    target: AnimatedPrimitiveTarget,
 }
 
 impl SpriteAnimation {
@@ -1228,19 +1612,57 @@ impl SpriteAnimation {
         scale_factor: f32,
     ) -> Self {
         Self {
-            transformation,
-            center,
-            scale_factor,
+            kind: SpriteAnimationKind::Transformation {
+                transformation,
+                center,
+                scale_factor,
+                post_transform: TransformationMatrix::unit(),
+            },
             base_color: Hsla::default(),
-            sprite_index: usize::MAX,
-            post_transform: TransformationMatrix::unit(),
+            base_opacity: 1.0,
+            target: AnimatedPrimitiveTarget::None,
+        }
+    }
+
+    pub(crate) fn color_sweep(sweep: TimedColorSweep, normalized_pos: f32) -> Self {
+        Self {
+            kind: SpriteAnimationKind::ColorSweep {
+                sweep,
+                normalized_pos,
+            },
+            base_color: Hsla::default(),
+            base_opacity: 1.0,
+            target: AnimatedPrimitiveTarget::None,
         }
     }
 
     pub(crate) fn with_post_transform(mut self, transform: TransformationMatrix) -> Self {
-        self.post_transform = transform;
+        if let SpriteAnimationKind::Transformation { post_transform, .. } = &mut self.kind {
+            *post_transform = transform;
+        }
         self
     }
+
+    pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
+        match self.kind {
+            SpriteAnimationKind::Transformation { transformation, .. } => {
+                transformation.min_frame_interval()
+            }
+            SpriteAnimationKind::ColorSweep { sweep, .. } => sweep.min_frame_interval(),
+        }
+    }
+
+    pub(crate) fn is_translation_invariant(&self) -> bool {
+        matches!(self.kind, SpriteAnimationKind::ColorSweep { .. })
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct QuadAnimation {
+    transformation: TimedTransformation,
+    base_background: Background,
+    base_border_color: Hsla,
+    quad_index: usize,
 }
 
 impl From<MonochromeSprite> for Primitive {
@@ -1254,7 +1676,7 @@ impl From<MonochromeSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
@@ -1273,7 +1695,7 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
@@ -1458,7 +1880,7 @@ mod tests {
     fn underline(x: f32) -> Underline {
         Underline {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             bounds: square(x),
             content_mask: ContentMask { bounds: square(x) },
             color: Hsla::default(),

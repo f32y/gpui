@@ -25,7 +25,8 @@ use crate::{
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled,
-    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Task, TimedColorSweep, TimedTransformation, TooltipId, TouchPhase, Visibility, Window,
+    WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -1854,6 +1855,8 @@ pub fn div() -> Div {
         prepaint_listener: None,
         image_cache: None,
         prepaint_order_fn: None,
+        timed_transformation: None,
+        timed_color_sweep: None,
     }
 }
 
@@ -1910,9 +1913,30 @@ pub struct Div {
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
+    timed_transformation: Option<TimedTransformation>,
+    timed_color_sweep: Option<TimedColorSweep>,
 }
 
 impl Div {
+    /// Continuously animate this `Div` and its painted children in the scene between two
+    /// transformations, phase-locked to the app's shared animation clock without re-rendering
+    /// the view.
+    ///
+    /// Does not affect layout or hit testing. When reduced motion is enabled, paints statically
+    /// using the starting pose's alpha.
+    pub fn with_timed_transformation(mut self, transformation: TimedTransformation) -> Self {
+        self.timed_transformation = Some(transformation);
+        self
+    }
+
+    /// Continuously sweep a horizontal highlight color band across text glyphs and monochrome
+    /// SVGs painted inside this `Div`, directly in the scene without re-rendering the view.
+    ///
+    /// When reduced motion is enabled, paints statically without registering an animation.
+    pub fn with_timed_color_sweep(mut self, sweep: TimedColorSweep) -> Self {
+        self.timed_color_sweep = Some(sweep);
+        self
+    }
     /// Add a listener to be called when the children of this `Div` are prepainted.
     /// This allows you to store the [`Bounds`] of the children for later use.
     pub fn on_children_prepainted(
@@ -2169,26 +2193,45 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
-        window.with_image_cache(image_cache, |window| {
-            self.interactivity.paint(
-                global_id,
-                inspector_id,
-                bounds,
-                hitbox.as_ref(),
-                window,
-                cx,
-                |style, window, cx| {
-                    // skip children
-                    if style.display == Display::None {
-                        return;
-                    }
+        let reduce_motion = cx.reduce_motion();
+        let paint_inner = |window: &mut Window| {
+            window.with_image_cache(image_cache, |window| {
+                self.interactivity.paint(
+                    global_id,
+                    inspector_id,
+                    bounds,
+                    hitbox.as_ref(),
+                    window,
+                    cx,
+                    |style, window, cx| {
+                        // skip children
+                        if style.display == Display::None {
+                            return;
+                        }
 
-                    for child in &mut self.children {
-                        child.paint(window, cx);
-                    }
-                },
-            )
-        });
+                        for child in &mut self.children {
+                            child.paint(window, cx);
+                        }
+                    },
+                )
+            });
+        };
+
+        if let Some(timed) = self.timed_transformation {
+            if timed.is_animated() && !reduce_motion {
+                window.with_timed_transformation(timed, bounds.center(), paint_inner);
+            } else {
+                let alpha = timed.from_pose().alpha_factor();
+                window.with_element_opacity(Some(alpha), paint_inner);
+            }
+        } else if let Some(sweep) = self.timed_color_sweep
+            && sweep.is_animated()
+            && !reduce_motion
+        {
+            window.with_timed_color_sweep(bounds, sweep, paint_inner);
+        } else {
+            paint_inner(window);
+        }
     }
 }
 
@@ -4353,6 +4396,23 @@ impl GroupHitboxes {
 /// A wrapper around an element that can store state, produced after assigning an ElementId.
 pub struct Stateful<E> {
     pub(crate) element: E,
+}
+
+impl Stateful<Div> {
+    /// Continuously animate this `Div` and its painted children in the scene between two
+    /// transformations, phase-locked to the app's shared animation clock without re-rendering
+    /// the view.
+    pub fn with_timed_transformation(mut self, transformation: TimedTransformation) -> Self {
+        self.element = self.element.with_timed_transformation(transformation);
+        self
+    }
+
+    /// Continuously sweep a horizontal highlight color band across text glyphs and monochrome
+    /// SVGs painted inside this `Div`, directly in the scene without re-rendering the view.
+    pub fn with_timed_color_sweep(mut self, sweep: TimedColorSweep) -> Self {
+        self.element = self.element.with_timed_color_sweep(sweep);
+        self
+    }
 }
 
 impl<E> Styled for Stateful<E>
