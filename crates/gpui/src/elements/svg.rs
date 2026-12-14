@@ -380,7 +380,8 @@ pub struct TimedTransformation {
     translation_easing: Easing,
     rotation_easing: Easing,
     alpha_easing: Easing,
-    alternate: bool,
+    alternate_peak: Option<f32>,
+    phase_offset: f32,
     min_frame_interval: Option<Duration>,
 }
 
@@ -396,7 +397,8 @@ impl TimedTransformation {
             translation_easing: Easing::Linear,
             rotation_easing: Easing::Linear,
             alpha_easing: Easing::Linear,
-            alternate: false,
+            alternate_peak: None,
+            phase_offset: 0.0,
             min_frame_interval: None,
         }
     }
@@ -465,7 +467,28 @@ impl TimedTransformation {
     /// Move from the start to the end and back again within each period,
     /// instead of jumping back to the start.
     pub fn alternate(mut self) -> Self {
-        self.alternate = true;
+        self.alternate_peak = Some(0.5);
+        self
+    }
+
+    /// Move from the start to the end over the first `peak_fraction` of each
+    /// period, then back to the start over the remaining `1.0 - peak_fraction`.
+    /// `peak_fraction` is clamped into `(0.0, 1.0)`; non-finite values are ignored.
+    pub fn alternate_with_peak(mut self, peak_fraction: f32) -> Self {
+        if peak_fraction.is_finite() {
+            self.alternate_peak = Some(peak_fraction.clamp(1e-4, 1.0 - 1e-4));
+        }
+        self
+    }
+
+    /// Shift this transformation forward in its cycle by `phase_offset`
+    /// (in cycle fractions, wrapped to `[0.0, 1.0)`), keeping it phase-locked
+    /// to the shared animation clock while staggering sibling elements.
+    /// Non-finite values are ignored.
+    pub fn with_phase_offset(mut self, phase_offset: f32) -> Self {
+        if phase_offset.is_finite() {
+            self.phase_offset = phase_offset.rem_euclid(1.0);
+        }
         self
     }
 
@@ -492,8 +515,15 @@ impl TimedTransformation {
         let mut delta = Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64)
             .as_secs_f32()
             / self.period.as_secs_f32();
-        if self.alternate {
-            delta = 1.0 - (2.0 * delta - 1.0).abs();
+        if self.phase_offset != 0.0 {
+            delta = (delta + self.phase_offset).rem_euclid(1.0);
+        }
+        if let Some(peak) = self.alternate_peak {
+            delta = if delta <= peak {
+                delta / peak
+            } else {
+                (1.0 - delta) / (1.0 - peak)
+            };
         }
 
         let interpolate =
@@ -872,14 +902,14 @@ mod tests {
                 .rendered_frame
                 .scene
                 .advance_animations(Duration::ZERO);
-            let q0 = window.rendered_frame.scene.quads[0].background.color.a;
+            let q0 = window.rendered_frame.scene.quads[0].background.solid.a;
             assert!((q0 - 0.8).abs() < 1e-4, "quad alpha at t=0: {q0}");
 
             window
                 .rendered_frame
                 .scene
                 .advance_animations(Duration::from_millis(500));
-            let q_mid = window.rendered_frame.scene.quads[0].background.color.a;
+            let q_mid = window.rendered_frame.scene.quads[0].background.solid.a;
             assert!((q_mid - 0.2).abs() < 1e-4, "quad alpha at t=500ms: {q_mid}");
         });
 
@@ -947,5 +977,45 @@ mod tests {
         });
 
         assert_eq!(renders.get(), renders_before);
+    }
+
+    #[crate::test]
+    fn test_timed_transformation_phase_offset_and_asymmetric_peak(cx: &mut TestAppContext) {
+        let (mut pose_after, renders) = animate(
+            TimedTransformation::new(Duration::from_secs(1))
+                .from(Transformation::alpha(0.2))
+                .to(Transformation::alpha(1.0))
+                .alternate_with_peak(0.3)
+                .with_phase_offset(0.25)
+                .with_alpha_easing(Easing::EaseInOut),
+            cx,
+        );
+        let renders_before_frames = renders.get();
+
+        // At t = 50ms (phase 0.05 + offset 0.25 = 0.30), the animation hits its peak.
+        let peak = pose_after(Duration::from_millis(50));
+        assert!(
+            (peak.alpha - 1.0).abs() < 1e-4,
+            "expected peak 1.0, got {}",
+            peak.alpha
+        );
+
+        // At t = 400ms (phase 0.40 + offset 0.25 = 0.65), halfway down the 70% decay leg.
+        let mid_decay = pose_after(Duration::from_millis(350));
+        assert!(
+            (mid_decay.alpha - 0.6).abs() < 1e-4,
+            "expected mid-decay 0.6, got {}",
+            mid_decay.alpha
+        );
+
+        // At t = 750ms (phase 0.75 + offset 0.25 = 1.0 -> 0.0), back at the trough.
+        let trough = pose_after(Duration::from_millis(350));
+        assert!(
+            (trough.alpha - 0.2).abs() < 1e-4,
+            "expected trough 0.2, got {}",
+            trough.alpha
+        );
+
+        assert_eq!(renders.get(), renders_before_frames);
     }
 }

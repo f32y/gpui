@@ -12426,7 +12426,7 @@ mod tests {
         assert_eq!(actual.thickness, expected.thickness);
         assert_eq!(actual.wavy, expected.wavy);
         assert_eq!(actual.color, expected.color);
-        assert_eq!(actual.pad, expected.pad);
+        assert_eq!(actual.animation, expected.animation);
     }
 
     fn underline_device_columns(underlines: &[Underline]) -> Vec<i32> {
