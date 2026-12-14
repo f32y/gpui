@@ -3722,17 +3722,16 @@ impl App {
     }
 
     #[inline(never)]
-    fn update_entity_erased(
-        &mut self,
-        handle: &AnyEntity,
-        entity_type: &str,
-        update: &mut dyn FnMut(&mut dyn Any, &mut App),
-    ) {
-        self.update(|cx| {
-            let mut lease = cx.entities.lease_erased(handle, entity_type);
-            update(lease.entity.as_deref_mut().unwrap(), cx);
-            cx.entities.end_lease_erased(handle.entity_id, lease);
-        });
+    #[track_caller]
+    fn begin_update_entity(&mut self, handle: &AnyEntity, entity_type: &str) -> LeaseInner {
+        self.start_update();
+        self.entities.lease_erased(handle, entity_type)
+    }
+
+    #[inline(never)]
+    fn finish_update_entity(&mut self, entity_id: EntityId, lease: LeaseInner) {
+        self.entities.end_lease_erased(entity_id, lease);
+        self.finish_update();
     }
 
     #[inline(never)]
@@ -3784,22 +3783,18 @@ impl AppContext for App {
 
     /// Updates the entity referenced by the given handle. The function is passed a mutable reference to the
     /// entity along with a `Context` for the entity.
-    #[inline(always)]
+    #[track_caller]
     fn update_entity<T: 'static, R>(
         &mut self,
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R {
-        let mut update = Some(update);
-        let mut result = None;
-        self.update_entity_erased(handle, type_name::<T>(), &mut |entity, cx| {
-            let value = update.take().unwrap()(
-                entity.downcast_mut::<T>().unwrap(),
-                &mut Context::new_context(cx, handle.downgrade()),
-            );
-            result = Some(value);
-        });
-        result.unwrap()
+        let mut lease = self.begin_update_entity(handle, type_name::<T>());
+        let entity = lease.downcast_mut::<T>();
+        let mut cx = Context::new_context(self, handle.downgrade());
+        let result = update(entity, &mut cx);
+        self.finish_update_entity(handle.entity_id, lease);
+        result
     }
 
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
@@ -3809,7 +3804,7 @@ impl AppContext for App {
         GpuiBorrow::new(handle.clone(), self)
     }
 
-    #[inline(always)]
+    #[inline]
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
         T: 'static,

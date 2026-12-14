@@ -94,6 +94,16 @@ pub(super) struct LeaseInner {
     pub(super) entity: Option<Box<dyn Any>>,
 }
 
+impl LeaseInner {
+    #[inline]
+    pub(super) fn downcast_mut<T: 'static>(&mut self) -> &mut T {
+        self.entity
+            .as_deref_mut()
+            .and_then(|entity| entity.downcast_mut::<T>())
+            .unwrap_or_else(|| entity_type_mismatch(type_name::<T>()))
+    }
+}
+
 impl EntityMap {
     pub fn new() -> Self {
         Self {
@@ -176,12 +186,19 @@ impl EntityMap {
         self.end_lease_erased(lease.id, lease.inner);
     }
 
-    #[inline(always)]
+    #[track_caller]
     pub fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
+        self.read_erased(entity, type_name::<T>())
+            .downcast_ref::<T>()
+            .unwrap_or_else(|| entity_type_mismatch(type_name::<T>()))
+    }
+
+    #[inline(never)]
+    #[track_caller]
+    fn read_erased(&self, entity: &AnyEntity, entity_type: &str) -> &dyn Any {
         self.assert_valid_context(entity);
         self.read_inner(entity.entity_id)
-            .and_then(|entity| entity.downcast_ref())
-            .unwrap_or_else(|| double_lease_panic("read", type_name::<T>()))
+            .unwrap_or_else(|| double_lease_panic("read", entity_type))
     }
 
     #[track_caller]
@@ -307,9 +324,18 @@ impl EntityMap {
     }
 }
 
+#[cold]
+#[inline(never)]
 #[track_caller]
 fn double_lease_panic(operation: &str, entity_type: &str) -> ! {
     panic!("cannot {operation} {entity_type} while it is already being updated")
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn entity_type_mismatch(entity_type: &str) -> ! {
+    panic!("entity type mismatch for {entity_type}")
 }
 
 pub(crate) struct Lease<T> {
@@ -771,6 +797,11 @@ impl AnyWeakEntity {
         }
     }
 
+    #[inline(never)]
+    pub(crate) fn upgrade_or_err(&self) -> Result<AnyEntity> {
+        self.upgrade().context("entity released")
+    }
+
     /// Creates a weak entity that can never be upgraded.
     pub fn new_invalid() -> Self {
         /// To hold the invariant that all ids are unique, and considering that slotmap
@@ -881,7 +912,6 @@ impl<T: 'static> WeakEntity<T> {
     /// Updates the entity referenced by this handle with the given function if
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
-    #[inline(always)]
     #[track_caller]
     pub fn update<C, R>(
         &self,
@@ -891,14 +921,16 @@ impl<T: 'static> WeakEntity<T> {
     where
         C: AppContext,
     {
-        let entity = self.upgrade().context("entity released")?;
+        let entity = Entity {
+            any_entity: self.any_entity.upgrade_or_err()?,
+            entity_type: self.entity_type,
+        };
         Ok(cx.update_entity(&entity, update))
     }
 
     /// Updates the entity referenced by this handle with the given function if
     /// the referenced entity still exists, within a visual context that has a window.
     /// Returns an error if the entity has been released.
-    #[inline(always)]
     pub fn update_in<C, R>(
         &self,
         cx: &mut C,
@@ -907,7 +939,10 @@ impl<T: 'static> WeakEntity<T> {
     where
         C: AppContext,
     {
-        let entity = self.upgrade().context("entity released")?;
+        let entity = Entity {
+            any_entity: self.any_entity.upgrade_or_err()?,
+            entity_type: self.entity_type,
+        };
         cx.with_window(entity.entity_id(), |window, app| {
             entity.update(app, |entity, cx| update(entity, window, cx))
         })
@@ -917,12 +952,14 @@ impl<T: 'static> WeakEntity<T> {
     /// Reads the entity referenced by this handle with the given function if
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
-    #[inline(always)]
     pub fn read_with<C, R>(&self, cx: &C, read: impl FnOnce(&T, &App) -> R) -> Result<R>
     where
         C: AppContext,
     {
-        let entity = self.upgrade().context("entity released")?;
+        let entity = Entity {
+            any_entity: self.any_entity.upgrade_or_err()?,
+            entity_type: self.entity_type,
+        };
         Ok(cx.read_entity(&entity, read))
     }
 

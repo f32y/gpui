@@ -1,9 +1,10 @@
+use crate::element::ElementObject;
 use crate::window::a11y::cache::{self, CachedA11y};
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, FocusId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce, Size,
-    Style, StyleRefinement, TextStyle, WeakEntity,
+    DispatchNodeId, Element, ElementId, Entity, EntityId, FocusId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex,
+    Render, RenderOnce, Size, Style, StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window, window::PaintTransform};
 use anyhow::Result;
@@ -11,7 +12,7 @@ use gpui_util::collections::{FxHashSet, TypeIdHashSet};
 use refineable::Refineable;
 use std::mem;
 use std::{
-    any::{TypeId, type_name},
+    any::{Any, TypeId, type_name},
     fmt,
     ops::Range,
 };
@@ -111,15 +112,16 @@ impl View for AnyView {
 }
 
 impl<V: 'static + Render> IntoElement for Entity<V> {
-    type Element = ViewElement<Entity<V>>;
+    type Element = ViewElement<AnyView>;
 
+    #[inline(never)]
     fn into_element(self) -> Self::Element {
-        ViewElement::with_type_name(self, type_name::<V>())
+        AnyView::from(self).into_element()
     }
 
     #[inline(never)]
     fn into_any_element(self) -> AnyElement {
-        self.into_element().into_any()
+        AnyView::from(self).into_any_element()
     }
 }
 
@@ -129,6 +131,11 @@ impl IntoElement for AnyView {
     fn into_element(self) -> Self::Element {
         let view_type_name = self.view_type_name;
         ViewElement::with_type_name(self, view_type_name)
+    }
+
+    #[inline(never)]
+    fn into_any_element(self) -> AnyElement {
+        self.into_element().into_any()
     }
 }
 
@@ -534,6 +541,209 @@ impl<V: View> Element for ViewElement<V> {
             // Stateless path: just paint the element.
             paint_component(std::any::type_name::<V>(), element, window, cx);
         }
+    }
+}
+
+/// A slim element wrapper for stateless [`RenderOnce`] components.
+///
+/// Unlike [`ViewElement`], this carries no entity/caching fields (`Option<StyleRefinement>`)
+/// and implements [`ElementObject`] directly through non-generic helpers so each
+/// `#[derive(IntoElement)]` component avoids monomorphizing `Drawable<ViewElement<Self>>`.
+#[doc(hidden)]
+pub struct Component<C: RenderOnce> {
+    component: Option<C>,
+    state: ComponentDrawState,
+}
+
+#[derive(Default)]
+struct ComponentDrawState {
+    element: Option<AnyElement>,
+    layout_id: Option<LayoutId>,
+    available_space: Option<Size<AvailableSpace>>,
+    node_id: Option<DispatchNodeId>,
+    #[cfg(debug_assertions)]
+    source: Option<&'static core::panic::Location<'static>>,
+}
+
+impl<C: RenderOnce> Component<C> {
+    /// Wrap a [`RenderOnce`] component as an element.
+    #[track_caller]
+    pub fn new(component: C) -> Self {
+        Self {
+            component: Some(component),
+            state: ComponentDrawState {
+                #[cfg(debug_assertions)]
+                source: Some(core::panic::Location::caller()),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl<C: RenderOnce> Element for Component<C> {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        #[cfg(debug_assertions)]
+        return self.state.source;
+
+        #[cfg(not(debug_assertions))]
+        return None;
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        request_layout_component(type_name::<C>(), window, cx, &mut |window, cx| {
+            render_view(self.component.take().unwrap(), window, cx)
+        })
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        element: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        prepaint_component(type_name::<C>(), element, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        element: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        paint_component(type_name::<C>(), element, window, cx);
+    }
+
+    #[inline(never)]
+    fn into_any(self) -> AnyElement {
+        AnyElement::from_element_object(self)
+    }
+}
+
+impl<C: RenderOnce> ElementObject for Component<C> {
+    fn inner_element(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
+        self.state
+            .request_layout(type_name::<C>(), window, cx, &mut |window, cx| {
+                render_view(self.component.take().unwrap(), window, cx)
+            })
+    }
+
+    fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
+        self.state.prepaint(type_name::<C>(), window, cx);
+    }
+
+    fn paint(&mut self, window: &mut Window, cx: &mut App) {
+        self.state.paint(type_name::<C>(), window, cx);
+    }
+
+    fn layout_as_root(
+        &mut self,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        self.state.layout_as_root(
+            type_name::<C>(),
+            available_space,
+            window,
+            cx,
+            &mut |window, cx| render_view(self.component.take().unwrap(), window, cx),
+        )
+    }
+}
+
+impl ComponentDrawState {
+    #[inline(never)]
+    fn request_layout(
+        &mut self,
+        name: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+    ) -> LayoutId {
+        debug_assert!(
+            self.layout_id.is_none(),
+            "must call request_layout only once"
+        );
+        let (layout_id, element) = request_layout_component(name, window, cx, render);
+        self.layout_id = Some(layout_id);
+        self.element = element;
+        layout_id
+    }
+
+    #[inline(never)]
+    fn prepaint(&mut self, name: &'static str, window: &mut Window, cx: &mut App) {
+        assert!(
+            self.layout_id.is_some(),
+            "must call request_layout before prepaint"
+        );
+        let node_id = window.next_frame.dispatch_tree.push_node();
+        self.element = prepaint_component(name, &mut self.element, window, cx);
+        window.next_frame.dispatch_tree.pop_node();
+        self.node_id = Some(node_id);
+    }
+
+    #[inline(never)]
+    fn paint(&mut self, name: &'static str, window: &mut Window, cx: &mut App) {
+        let node_id = self
+            .node_id
+            .take()
+            .expect("must call prepaint before paint");
+        window.next_frame.dispatch_tree.set_active_node(node_id);
+        paint_component(name, &mut self.element, window, cx);
+        self.element = None;
+        self.layout_id = None;
+        self.available_space = None;
+    }
+
+    #[inline(never)]
+    fn layout_as_root(
+        &mut self,
+        name: &'static str,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+        render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+    ) -> Size<Pixels> {
+        let layout_id = match self.layout_id {
+            Some(layout_id) => {
+                if self.available_space != Some(available_space) {
+                    window.compute_layout(layout_id, available_space, cx);
+                    self.available_space = Some(available_space);
+                }
+                layout_id
+            }
+            None => {
+                let layout_id = self.request_layout(name, window, cx, render);
+                window.compute_layout(layout_id, available_space, cx);
+                self.available_space = Some(available_space);
+                layout_id
+            }
+        };
+        window.layout_bounds(layout_id).size
     }
 }
 

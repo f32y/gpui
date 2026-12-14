@@ -79,6 +79,11 @@ impl ParentElement for ImageCacheElement {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         self.children.extend(elements)
     }
+
+    #[inline(never)]
+    fn push_child(&mut self, child: AnyElement) {
+        self.children.push(child);
+    }
 }
 
 impl Styled for ImageCacheElement {

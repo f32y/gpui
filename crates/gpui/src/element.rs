@@ -199,12 +199,20 @@ pub trait ParentElement {
     /// Extend this element's children with the given child elements.
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>);
 
+    /// Append a single dynamically-typed child element to this element.
+    ///
+    /// Container elements can override this with a `#[inline(never)]` implementation
+    /// so [`ParentElement::child`] avoids monomorphizing `extend` at every call site.
+    fn push_child(&mut self, child: AnyElement) {
+        self.extend(std::iter::once(child));
+    }
+
     /// Add a single child element to this element.
     fn child(mut self, child: impl IntoElement) -> Self
     where
         Self: Sized,
     {
-        self.extend(std::iter::once(child.into_any_element()));
+        self.push_child(child.into_any_element());
         self
     }
 
@@ -310,7 +318,7 @@ impl Display for GlobalElementId {
     }
 }
 
-trait ElementObject {
+pub(crate) trait ElementObject {
     fn inner_element(&mut self) -> &mut dyn Any;
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
@@ -440,41 +448,18 @@ impl<E: Element> Drawable<E> {
 
                 let bounds = window.layout_bounds(layout_id);
                 let mut pushed_a11y_node = false;
-                if window.a11y.is_active() {
-                    if let Some(global_id) = global_id.as_ref() {
-                        if let Some(role) = self.element.a11y_role() {
-                            let node_id = global_id.accesskit_node_id();
-                            let mut node = accesskit::Node::new(role);
-                            let scale = window.scale_factor();
-                            node.set_bounds(accesskit::Rect {
-                                x0: (bounds.origin.x.0 * scale) as f64,
-                                y0: (bounds.origin.y.0 * scale) as f64,
-                                x1: ((bounds.origin.x.0 + bounds.size.width.0) * scale) as f64,
-                                y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
-                            });
-                            self.element.write_a11y_info(&mut node);
-                            window.a11y.node_bounds.insert(node_id, bounds);
-                            pushed_a11y_node = window.a11y.nodes.push(node_id, node);
-                            #[cfg(debug_assertions)]
-                            if pushed_a11y_node {
-                                let view = window
-                                    .a11y
-                                    .view_type_names
-                                    .get(&window.current_view())
-                                    .copied();
-                                let source_location = self.element.source_location();
-                                window.a11y.nodes.record_node_info(
-                                    node_id,
-                                    crate::window::a11y::debug::NodeDebugInfo {
-                                        synthetic: false,
-                                        view,
-                                        element_id: global_id.last().map(|id| format!("{id:?}")),
-                                        source_location,
-                                    },
-                                );
-                            }
-                        }
-                    }
+                if window.a11y.is_active()
+                    && let Some(global_id) = global_id.as_ref()
+                    && let Some(role) = self.element.a11y_role()
+                {
+                    pushed_a11y_node = prepaint_a11y_push(
+                        global_id,
+                        role,
+                        bounds,
+                        self.element.source_location(),
+                        window,
+                        &mut |node| self.element.write_a11y_info(node),
+                    );
                 }
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
@@ -489,29 +474,14 @@ impl<E: Element> Drawable<E> {
                 window.next_frame.dispatch_tree.pop_node();
 
                 if pushed_a11y_node {
-                    if let Some(global_id) = global_id.as_ref() {
-                        #[cfg(debug_assertions)]
-                        let creator = crate::window::a11y::debug::NodeCreator {
-                            view: window
-                                .a11y
-                                .view_type_names
-                                .get(&window.current_view())
-                                .copied(),
-                            element_id: global_id.last().map(|id| format!("{id:?}")),
-                            source_location: self.element.source_location(),
-                        };
-                        let mut builder = A11ySubtreeBuilder::new(
-                            global_id.accesskit_node_id(),
-                            &mut window.a11y.nodes,
-                        );
-                        #[cfg(debug_assertions)]
-                        {
-                            builder = builder.with_creator(creator);
-                        }
-                        self.element
-                            .a11y_synthetic_children(&mut prepaint, &mut builder);
-                    }
-                    window.a11y.nodes.pop();
+                    prepaint_a11y_finish(
+                        global_id.as_ref(),
+                        self.element.source_location(),
+                        window,
+                        &mut |builder| {
+                            self.element.a11y_synthetic_children(&mut prepaint, builder);
+                        },
+                    );
                 }
 
                 if global_id.is_some() {
@@ -670,12 +640,20 @@ impl AnyElement {
     /// This always allocates and always adds a level of boxing, even when `element` is
     /// already an [`AnyElement`], which would nest one `AnyElement` inside another. Call
     /// [`Element::into_any`] instead; it skips the wrapper for `AnyElement` itself.
+    #[inline(never)]
     fn new_please_call_into_any_to_avoid_double_box<E>(element: E) -> Self
     where
         E: 'static + Element,
         E::RequestLayoutState: Any,
     {
         let element = with_element_arena(|arena| arena.alloc(|| Drawable::new(element)))
+            .map(|element| element as &mut dyn ElementObject);
+        AnyElement(element)
+    }
+
+    #[inline(never)]
+    pub(crate) fn from_element_object<T: ElementObject + 'static>(object: T) -> Self {
+        let element = with_element_arena(|arena| arena.alloc(|| object))
             .map(|element| element as &mut dyn ElementObject);
         AnyElement(element)
     }
@@ -861,6 +839,80 @@ impl Element for Empty {
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
     window.element_id_stack.global_id()
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(debug_assertions), expect(unused_variables))]
+fn prepaint_a11y_push(
+    global_id: &GlobalElementId,
+    role: accesskit::Role,
+    bounds: Bounds<Pixels>,
+    source_location: Option<&'static panic::Location<'static>>,
+    window: &mut Window,
+    write_info: &mut dyn FnMut(&mut accesskit::Node),
+) -> bool {
+    let node_id = global_id.accesskit_node_id();
+    let mut node = accesskit::Node::new(role);
+    let scale = window.scale_factor();
+    node.set_bounds(accesskit::Rect {
+        x0: (bounds.origin.x.0 * scale) as f64,
+        y0: (bounds.origin.y.0 * scale) as f64,
+        x1: ((bounds.origin.x.0 + bounds.size.width.0) * scale) as f64,
+        y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
+    });
+    write_info(&mut node);
+    window.a11y.node_bounds.insert(node_id, bounds);
+    let pushed_a11y_node = window.a11y.nodes.push(node_id, node);
+    #[cfg(debug_assertions)]
+    if pushed_a11y_node {
+        let view = window
+            .a11y
+            .view_type_names
+            .get(&window.current_view())
+            .copied();
+        window.a11y.nodes.record_node_info(
+            node_id,
+            crate::window::a11y::debug::NodeDebugInfo {
+                synthetic: false,
+                view,
+                element_id: global_id.last().map(|id| format!("{id:?}")),
+                source_location,
+            },
+        );
+    }
+    pushed_a11y_node
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(debug_assertions), expect(unused_variables))]
+fn prepaint_a11y_finish(
+    global_id: Option<&GlobalElementId>,
+    source_location: Option<&'static panic::Location<'static>>,
+    window: &mut Window,
+    write_children: &mut dyn FnMut(&mut A11ySubtreeBuilder),
+) {
+    if let Some(global_id) = global_id {
+        #[cfg(debug_assertions)]
+        let creator = crate::window::a11y::debug::NodeCreator {
+            view: window
+                .a11y
+                .view_type_names
+                .get(&window.current_view())
+                .copied(),
+            element_id: global_id.last().map(|id| format!("{id:?}")),
+            source_location,
+        };
+        let mut builder =
+            A11ySubtreeBuilder::new(global_id.accesskit_node_id(), &mut window.a11y.nodes);
+        #[cfg(debug_assertions)]
+        {
+            builder = builder.with_creator(creator);
+        }
+        write_children(&mut builder);
+    }
+    window.a11y.nodes.pop();
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
