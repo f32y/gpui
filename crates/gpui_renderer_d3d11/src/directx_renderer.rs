@@ -3115,9 +3115,7 @@ mod tests {
             origin: point(ScaledPixels(x), ScaledPixels(y)),
             size: size(ScaledPixels(width), ScaledPixels(height)),
         };
-        let content_mask = ContentMask {
-            bounds: bounds(0., 0., 64., 64.),
-        };
+        let content_mask = ContentMask::new(bounds(0., 0., 64., 64.));
 
         for alpha in [1., 0.5] {
             let mut scene = Scene::default();

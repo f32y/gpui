@@ -223,12 +223,10 @@ fn reused_atlas_identifiers_refresh_pixels_without_scene_changes() -> Result<()>
                 origin: point(ScaledPixels(8.), ScaledPixels(8.)),
                 size: size(ScaledPixels(8.), ScaledPixels(8.)),
             },
-            content_mask: ContentMask {
-                bounds: Bounds {
-                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-                    size: size(ScaledPixels(64.), ScaledPixels(64.)),
-                },
-            },
+            content_mask: ContentMask::new(Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(64.), ScaledPixels(64.)),
+            }),
             corner_radii: Default::default(),
             tile,
         });
@@ -259,9 +257,7 @@ fn scene_for_frame(frame: usize, tiles: &[AtlasTile]) -> Scene {
         size: size(ScaledPixels(width), ScaledPixels(height)),
     };
 
-    let content_mask = ContentMask {
-        bounds: bounds(0., 0., 64., 64.),
-    };
+    let content_mask = ContentMask::new(bounds(0., 0., 64., 64.));
 
     let mut scene = Scene::default();
 

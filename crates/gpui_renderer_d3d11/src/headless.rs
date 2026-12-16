@@ -332,7 +332,7 @@ mod tests {
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: color.into(),
             border_color: color,
             corner_radii: Corners::default(),
@@ -371,6 +371,94 @@ mod tests {
         assert_pixel(&image, 24, 16, RED);
         assert_pixel(&image, 40, 16, BLUE);
         assert_pixel(&image, 56, 16, BLUE);
+        Ok(())
+    }
+
+    #[test]
+    fn headless_renderer_clips_opaque_and_gradient_quads_to_rounded_content_mask() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let full = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 64.0.into(),
+            },
+        };
+
+        // 1. Opaque unrounded child quad clipped by a rounded content mask must not leak
+        // into the four outer corner triangles (and must not bypass via the opaque pass).
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        scene.insert_primitive(Quad {
+            order: 1,
+            border_style: BorderStyle::Solid,
+            bounds: full,
+            content_mask: ContentMask::rounded(full, Corners::all(16.0.into())),
+            background: gpui::red().into(),
+            border_color: gpui::red(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+        assert_pixel(&image, 1, 1, BLUE);
+        assert_pixel(&image, 62, 1, BLUE);
+        assert_pixel(&image, 1, 62, BLUE);
+        assert_pixel(&image, 62, 62, BLUE);
+        assert_pixel(&image, 32, 32, RED);
+        assert_pixel(&image, 20, 20, RED);
+
+        // 2. Linear-gradient overlay (like a top scroll fade) clipped to top rounded corners
+        // must not bleed opaque gradient color outside the top-left / top-right arcs.
+        let top_strip = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 64.0.into(),
+                height: 24.0.into(),
+            },
+        };
+        let mut grad_scene = Scene::default();
+        grad_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        grad_scene.insert_primitive(Quad {
+            order: 1,
+            border_style: BorderStyle::Solid,
+            bounds: top_strip,
+            content_mask: ContentMask::rounded(
+                full,
+                Corners {
+                    top_left: 16.0.into(),
+                    top_right: 16.0.into(),
+                    bottom_right: 0.0.into(),
+                    bottom_left: 0.0.into(),
+                },
+            ),
+            background: gpui::linear_gradient(
+                180.0,
+                gpui::linear_color_stop(gpui::red(), 0.0),
+                gpui::linear_color_stop(gpui::red().opacity(0.0), 1.0),
+            ),
+            border_color: gpui::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        grad_scene.finish();
+
+        let grad_image = renderer.render_scene_to_image(&grad_scene, device_size(64, 64))?;
+        assert_pixel(&grad_image, 1, 1, BLUE);
+        assert_pixel(&grad_image, 62, 1, BLUE);
+        // At pixel center y = 0.5 of a 24px vertical fade-out gradient, red alpha is ~0.98 over blue.
+        let top_center = grad_image.get_pixel(32, 0).0;
+        assert!(
+            top_center[0] >= 240 && top_center[2] <= 15,
+            "top-center gradient pixel (32, 0) was {top_center:?}, expected nearly opaque red"
+        );
         Ok(())
     }
 

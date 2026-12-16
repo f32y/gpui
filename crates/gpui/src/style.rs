@@ -7,9 +7,9 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
-    point, px, quad, rems, size,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, IsZero, Length, Pixels,
+    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window,
+    black, phi, point, px, quad, rems, size,
 };
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
@@ -665,7 +665,7 @@ impl Style {
                     max.y -= self.border_widths.bottom.to_pixels(rem_size);
                 }
 
-                let bounds = match (
+                let mask_bounds = match (
                     self.overflow.x == Overflow::Visible,
                     self.overflow.y == Overflow::Visible,
                 ) {
@@ -685,7 +685,43 @@ impl Style {
                     (false, false) => Bounds::from_corners(min, max),
                 };
 
-                Some(ContentMask { bounds })
+                let outer_radii = self
+                    .corner_radii
+                    .to_pixels(rem_size)
+                    .clamp_radii_for_quad_size(bounds.size);
+                let corner_radii = if outer_radii.is_zero() || mask_bounds.is_empty() {
+                    Corners::default()
+                } else {
+                    let zero = px(0.);
+                    let inset_left = (mask_bounds.left() - bounds.left()).max(zero);
+                    let inset_right = (bounds.right() - mask_bounds.right()).max(zero);
+                    let inset_top = (mask_bounds.top() - bounds.top()).max(zero);
+                    let inset_bottom = (bounds.bottom() - mask_bounds.bottom()).max(zero);
+                    let inner_radius =
+                        |radius: Pixels, inset_a: Pixels, inset_b: Pixels| -> Pixels {
+                            (radius - inset_a.max(inset_b)).max(zero)
+                        };
+                    Corners {
+                        top_left: inner_radius(outer_radii.top_left, inset_left, inset_top),
+                        top_right: inner_radius(outer_radii.top_right, inset_right, inset_top),
+                        bottom_right: inner_radius(
+                            outer_radii.bottom_right,
+                            inset_right,
+                            inset_bottom,
+                        ),
+                        bottom_left: inner_radius(
+                            outer_radii.bottom_left,
+                            inset_left,
+                            inset_bottom,
+                        ),
+                    }
+                    .clamp_radii_for_quad_size(mask_bounds.size)
+                };
+
+                Some(ContentMask {
+                    bounds: mask_bounds,
+                    corner_radii,
+                })
             }
         }
     }

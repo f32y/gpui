@@ -1568,6 +1568,11 @@ impl MetalRenderer {
                 instance_bindings.surfaces.offset,
                 SurfaceInputIndex::Surfaces as usize,
             );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.surfaces.buffer),
+                instance_bindings.surfaces.offset,
+                SurfaceInputIndex::Surfaces as usize,
+            );
         }
 
         for (index, surface) in surfaces.iter().enumerate() {
@@ -2368,7 +2373,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(gpui::Quad {
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             background: gpui::red().into(),
             ..Default::default()
         });
@@ -2443,7 +2448,7 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: ContentMask::new(bounds),
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);
@@ -2507,9 +2512,7 @@ mod tests {
             origin: point(ScaledPixels(x), ScaledPixels(y)),
             size: size(ScaledPixels(width), ScaledPixels(height)),
         };
-        let content_mask = ContentMask {
-            bounds: bounds(0., 0., 64., 64.),
-        };
+        let content_mask = ContentMask::new(bounds(0., 0., 64., 64.));
 
         let mut scene = Scene::default();
         for (x, color) in [(0., black()), (32., white())] {

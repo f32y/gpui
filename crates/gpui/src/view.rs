@@ -398,6 +398,7 @@ impl ViewElementState {
             && previous.bounds.size == next.bounds.size
             && previous.content_mask.bounds == previous.bounds
             && next.content_mask.bounds == next.bounds
+            && previous.content_mask.corner_radii == next.content_mask.corner_radii
             && offset.x.0.fract() == 0.
             && offset.y.0.fract() == 0.
             && self.a11y.as_ref().is_none_or(CachedA11y::can_translate)
@@ -819,7 +820,7 @@ fn prepaint_view(
             |element_state, window| {
                 let mut content_mask = window.content_mask();
                 if clip {
-                    content_mask.bounds = content_mask.bounds.intersect(&bounds);
+                    content_mask = content_mask.intersect(&ContentMask::new(bounds));
                 }
                 let text_style = window.text_style();
                 let opacity = window.element_opacity();

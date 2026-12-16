@@ -246,9 +246,7 @@ mod tests {
 
         scene.insert_primitive(Quad {
             bounds: bounds(x, 10., 5., 5.),
-            content_mask: ContentMask {
-                bounds: bounds(0., 0., 100., 100.),
-            },
+            content_mask: ContentMask::new(bounds(0., 0., 100., 100.)),
             background: red().into(),
             ..Quad::default()
         });
@@ -349,9 +347,7 @@ mod tests {
             0,
             Quad {
                 bounds: bounds(0., 0., 100., 100.),
-                content_mask: ContentMask {
-                    bounds: bounds(0., 0., 100., 100.),
-                },
+                content_mask: ContentMask::new(bounds(0., 0., 100., 100.)),
                 ..Quad::default()
             },
         );
