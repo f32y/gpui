@@ -929,6 +929,15 @@ impl TextLayout {
 
     /// Get the byte index into the input of the pixel position.
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        self._index_for_position(position, false)
+    }
+
+    /// Get the closest character boundary byte index into the input for the pixel position.
+    pub fn closest_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        self._index_for_position(position, true)
+    }
+
+    fn _index_for_position(&self, position: Point<Pixels>, closest: bool) -> Result<usize, usize> {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -946,15 +955,20 @@ impl TextLayout {
         let mut line_start_ix = 0;
         for line in &element_state.lines {
             let line_bottom = line_origin.y + line.size(line_height).height;
-            if position.y > line_bottom {
+            if position.y >= line_bottom {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
                 let position_within_line = position - line_origin;
-                match line.index_for_position(position_within_line, line_height) {
-                    Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
-                    Err(index_within_line) => return Err(line_start_ix + index_within_line),
-                }
+                let res = if closest {
+                    line.closest_index_for_position(position_within_line, line_height)
+                } else {
+                    line.index_for_position(position_within_line, line_height)
+                };
+                return match res {
+                    Ok(index_within_line) => Ok(line_start_ix + index_within_line),
+                    Err(index_within_line) => Err(line_start_ix + index_within_line),
+                };
             }
         }
 
@@ -1476,5 +1490,61 @@ mod tests {
             make_text_unstable_id(false).id,
             make_text_unstable_id(true).id
         );
+    }
+
+    #[crate::test]
+    fn text_layout_closest_index_for_position_and_line_boundaries(cx: &mut crate::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let text = SharedString::from("ABCD\nEF");
+            let layout = TextLayout::default();
+            let measure = layout.measurement(text.clone(), None, window);
+            let space = Size {
+                width: crate::AvailableSpace::Definite(crate::px(400.)),
+                height: crate::AvailableSpace::MaxContent,
+            };
+            let measured_size = measure.measure(Size::default(), space, true, window, cx);
+            let bounds = Bounds::new(crate::point(crate::px(10.), crate::px(20.)), measured_size);
+            layout.prepaint(bounds, &text);
+
+            let line_height = layout.line_height();
+            let line0_y = bounds.top() + line_height * 0.5;
+            let x0 = layout.position_for_index(0).unwrap().x;
+            let x1 = layout.position_for_index(1).unwrap().x;
+            let x3 = layout.position_for_index(3).unwrap().x;
+            let x4 = layout.position_for_index(4).unwrap().x;
+            let char0_w = x1 - x0;
+            let char3_w = x4 - x3;
+
+            // Near right edge of 'A': floor keeps 0, closest snaps to 1.
+            let near_a_right = crate::point(x0 + char0_w * 0.85, line0_y);
+            assert_eq!(layout.index_for_position(near_a_right), Ok(0));
+            assert_eq!(layout.closest_index_for_position(near_a_right), Ok(1));
+
+            // Near left edge of 'A': both map to 0.
+            let near_a_left = crate::point(x0 + char0_w * 0.15, line0_y);
+            assert_eq!(layout.index_for_position(near_a_left), Ok(0));
+            assert_eq!(layout.closest_index_for_position(near_a_left), Ok(0));
+
+            // Final character 'D' on line 0: left half snaps to 3, right half snaps to 4.
+            let near_d_left = crate::point(x3 + char3_w * 0.15, line0_y);
+            let near_d_right = crate::point(x3 + char3_w * 0.85, line0_y);
+            assert_eq!(layout.index_for_position(near_d_right), Ok(3));
+            assert_eq!(layout.closest_index_for_position(near_d_left), Ok(3));
+            assert_eq!(layout.closest_index_for_position(near_d_right), Ok(4));
+
+            // Exact top pixel of line 1 (`y == bounds.top() + line_height`) must land on line 1, not jump back to 0.
+            let line1_top_left = crate::point(x0 + crate::px(0.5), bounds.top() + line_height);
+            assert_eq!(layout.index_for_position(line1_top_left), Ok(5));
+            assert_eq!(layout.closest_index_for_position(line1_top_left), Ok(5));
+
+            // Exact bottom edge of the whole layout must resolve to text end.
+            let exact_bottom = crate::point(x0 + crate::px(0.5), bounds.bottom());
+            assert_eq!(layout.index_for_position(exact_bottom), Err(text.len()));
+            assert_eq!(
+                layout.closest_index_for_position(exact_bottom),
+                Err(text.len())
+            );
+        });
     }
 }

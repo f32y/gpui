@@ -282,15 +282,11 @@ impl LineLayout {
             }
         }
 
-        if self.len == 1 {
-            if x > self.width / 2. {
-                return 1;
-            } else {
-                return 0;
-            }
+        if self.width - x < x - prev_x {
+            self.len
+        } else {
+            prev_index
         }
-
-        self.len
     }
 
     /// The x position of the character at the given index
@@ -1384,5 +1380,114 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_closest_index_for_x_single_and_trailing_chars() {
+        // Empty line
+        let empty = LineLayout::default();
+        assert_eq!(empty.closest_index_for_x(px(-5.)), 0);
+        assert_eq!(empty.closest_index_for_x(px(0.)), 0);
+        assert_eq!(empty.closest_index_for_x(px(5.)), 0);
+
+        // Single ASCII character
+        let mut single_ascii = make_layout(vec![glyph_at(0., 0)]);
+        single_ascii.width = px(10.);
+        single_ascii.len = 1;
+        assert_eq!(single_ascii.closest_index_for_x(px(-2.)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(4.9)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(5.0)), 0);
+        assert_eq!(single_ascii.closest_index_for_x(px(5.1)), 1);
+        assert_eq!(single_ascii.closest_index_for_x(px(20.)), 1);
+
+        // Single multi-byte UTF-8 character ("中", 3 bytes)
+        let mut single_cjk = make_layout(vec![glyph_at(0., 0)]);
+        single_cjk.width = px(16.);
+        single_cjk.len = "中".len();
+        assert_eq!(single_cjk.closest_index_for_x(px(1.0)), 0);
+        assert_eq!(single_cjk.closest_index_for_x(px(8.0)), 0);
+        assert_eq!(single_cjk.closest_index_for_x(px(8.1)), 3);
+        assert_eq!(single_cjk.closest_index_for_x(px(20.0)), 3);
+
+        // Multi-character ASCII ("ABCD"): check internal and final character midpoints
+        let mut ascii = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(10., 1),
+            glyph_at(20., 2),
+            glyph_at(30., 3),
+        ]);
+        ascii.width = px(40.);
+        ascii.len = 4;
+        assert_eq!(ascii.closest_index_for_x(px(4.9)), 0);
+        assert_eq!(ascii.closest_index_for_x(px(5.1)), 1);
+        assert_eq!(ascii.closest_index_for_x(px(9.9)), 1);
+        assert_eq!(ascii.closest_index_for_x(px(30.1)), 3);
+        assert_eq!(ascii.closest_index_for_x(px(34.9)), 3);
+        assert_eq!(ascii.closest_index_for_x(px(35.0)), 3);
+        assert_eq!(ascii.closest_index_for_x(px(35.1)), 4);
+        assert_eq!(ascii.closest_index_for_x(px(45.0)), 4);
+
+        // Multi-character CJK ("你好"): check both characters around midpoints
+        let mut cjk = make_layout(vec![glyph_at(0., 0), glyph_at(16., 3)]);
+        cjk.width = px(32.);
+        cjk.len = "你好".len();
+        assert_eq!(cjk.closest_index_for_x(px(7.9)), 0);
+        assert_eq!(cjk.closest_index_for_x(px(8.1)), 3);
+        assert_eq!(cjk.closest_index_for_x(px(17.0)), 3);
+        assert_eq!(cjk.closest_index_for_x(px(24.0)), 3);
+        assert_eq!(cjk.closest_index_for_x(px(24.1)), 6);
+    }
+
+    #[test]
+    fn test_wrapped_line_closest_index_for_position() {
+        let mut unwrapped = make_layout((0..9).map(|ix| glyph_at(ix as f32 * 10., ix)).collect());
+        unwrapped.width = px(90.);
+        unwrapped.len = 9;
+
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(unwrapped),
+            wrap_boundaries: SmallVec::from_slice(&[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 5,
+            }]),
+            wrap_width: Some(px(50.)),
+        };
+
+        let lh = px(20.);
+        // Visual line 0: bytes 0..5 at x in [0, 50)
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(9.), px(10.)), lh),
+            Ok(1)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(46.), px(10.)), lh),
+            Ok(5)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(55.), px(10.)), lh),
+            Err(5)
+        );
+
+        // Visual line 1 (last line): bytes 5..9 at x in [0, 40)
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(2.), px(30.)), lh),
+            Ok(5)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(8.), px(30.)), lh),
+            Ok(6)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(32.), px(30.)), lh),
+            Ok(8)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(38.), px(30.)), lh),
+            Ok(9)
+        );
+        assert_eq!(
+            wrapped.closest_index_for_position(point(px(45.), px(30.)), lh),
+            Err(9)
+        );
     }
 }
