@@ -29,6 +29,7 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, RECT, S_OK},
         Graphics::{
+            Direct2D::Common::D2D_RECT_F,
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
@@ -140,6 +141,7 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     target_alpha_enabled: bool,
+    shows_native_views: bool,
     /// Remembered so a composition rebuilt after device loss matches the
     /// material the window is configured for.
     background_appearance: WindowBackgroundAppearance,
@@ -147,6 +149,9 @@ pub struct D3D11Renderer {
     force_full_present: bool,
     /// Also empty while the composition is being rebuilt after device loss.
     composition: Option<WindowComposition>,
+    /// Incremented whenever `composition` is replaced so the platform window
+    /// knows to recreate native view visuals on the new DirectComposition device.
+    composition_generation: u64,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
     damage: SceneDamage,
@@ -210,6 +215,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    native_view_pipeline: PipelineState<NativeViewBounds>,
     backdrop_downsample_pipeline: PipelineState<BackdropBlurPass>,
     backdrop_blur_pipeline: PipelineState<BackdropBlurPass>,
     backdrop_composite_pipeline: PipelineState<BackdropBlurSprite>,
@@ -236,22 +242,39 @@ impl Drop for Annotation<'_> {
     }
 }
 
+/// Placement of a native view's DirectComposition container visual for one frame.
+pub struct NativeViewVisualPlacement<'a> {
+    pub visual: &'a IDCompositionVisual,
+    pub bounds: Bounds<DevicePixels>,
+    pub clip_bounds: Bounds<DevicePixels>,
+    pub visible: bool,
+}
+
+struct AttachedNativeVisual {
+    visual: IDCompositionVisual,
+    offset_x: f32,
+    offset_y: f32,
+    clip_rect: [f32; 4],
+}
+
 pub(crate) struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
+    root_visual: IDCompositionVisual,
+    native_views_visual: IDCompositionVisual,
+    swap_chain_visual: IDCompositionVisual,
+    attached_native_visuals: Vec<AttachedNativeVisual>,
 }
 
 /// How the window's swap chain reaches the screen.
 ///
-/// [`Self::Direct`] is plain DirectComposition, a single visual holding the swap
-/// chain, and is what every window uses. [`Self::HostBackdrop`] additionally
+/// [`Self::Direct`] is plain DirectComposition, with native view visuals seated
+/// beneath the GPUI swap chain visual so alpha cutouts reveal them while GPUI
+/// overlays composite cleanly on top. [`Self::HostBackdrop`] additionally
 /// carries a blurred backdrop beneath the swap chain, for windows that need the
 /// material while they are not active (see [`crate::HostBackdropComposition`]).
 pub(crate) enum WindowComposition {
-    // Both payloads exist to own the composition: dropping one tears down the
-    // window's tree, so they are held rather than read.
-    Direct(#[expect(dead_code)] DirectComposition),
+    Direct(DirectComposition),
     HostBackdrop(#[expect(dead_code)] HostBackdropComposition),
 }
 
@@ -376,11 +399,13 @@ impl D3D11Renderer {
             globals,
             pipelines,
             target_alpha_enabled,
+            shows_native_views: false,
             background_appearance,
             composited_blur_available: target.uses_direct_composition()
                 && windows_build_number() >= 22000,
             force_full_present: false,
             composition,
+            composition_generation: 1,
             font_rendering_params,
             invalidate_devices,
             damage: SceneDamage::new(BUFFER_COUNT),
@@ -593,7 +618,8 @@ impl D3D11Renderer {
             .context("Creating DirectXGlobalElements")?;
         let (composition, background_appearance) =
             create_window_composition(&devices, &resources, target, self.background_appearance)?;
-        let target_alpha_enabled = target_alpha_enabled_for(background_appearance);
+        let target_alpha_enabled =
+            target_alpha_enabled_for(background_appearance) || self.shows_native_views;
         let pipelines = DirectXRenderPipelines::new(&devices.device, target_alpha_enabled)
             .context("Creating DirectXRenderPipelines")?;
 
@@ -611,6 +637,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.composition = composition;
+        self.composition_generation = self.composition_generation.wrapping_add(1);
         if self.background_appearance == WindowBackgroundAppearance::CompositedBlur
             && background_appearance == WindowBackgroundAppearance::Opaque
         {
@@ -640,7 +667,7 @@ impl D3D11Renderer {
             self.composited_blur_available = false;
         }
 
-        let target_alpha_enabled = target_alpha_enabled_for(applied);
+        let target_alpha_enabled = target_alpha_enabled_for(applied) || self.shows_native_views;
         if target_alpha_enabled != self.target_alpha_enabled {
             let devices = self.devices.as_ref().context("DirectX devices missing")?;
             // Background appearance changes only on user input, so a one-time
@@ -652,6 +679,64 @@ impl D3D11Renderer {
         self.background_appearance = applied;
         self.force_full_present = true;
         Ok(applied)
+    }
+
+    fn set_shows_native_views(&mut self, shows_native_views: bool) -> Result<()> {
+        if shows_native_views == self.shows_native_views {
+            return Ok(());
+        }
+        self.shows_native_views = shows_native_views;
+        let target_alpha_enabled =
+            target_alpha_enabled_for(self.background_appearance) || self.shows_native_views;
+        if target_alpha_enabled != self.target_alpha_enabled {
+            let devices = self.devices.as_ref().context("DirectX devices missing")?;
+            self.pipelines = DirectXRenderPipelines::new(&devices.device, target_alpha_enabled)
+                .context("Recreating DirectX render pipelines for native views")?;
+            self.target_alpha_enabled = target_alpha_enabled;
+            self.force_full_present = true;
+        }
+        Ok(())
+    }
+
+    /// Returns whether this renderer owns a DirectComposition tree capable of
+    /// hosting native view visuals beneath the GPUI swap chain.
+    pub fn supports_native_views(&self) -> bool {
+        matches!(self.composition, Some(WindowComposition::Direct(_)))
+    }
+
+    /// Returns a generation counter incremented whenever the DirectComposition
+    /// device and visual tree are recreated.
+    pub fn composition_generation(&self) -> u64 {
+        self.composition_generation
+    }
+
+    /// Creates a new container visual on the window's DirectComposition device
+    /// for hosting a native view's visual tree.
+    pub fn create_native_view_visual(&self) -> Result<IDCompositionVisual> {
+        let Some(WindowComposition::Direct(composition)) = &self.composition else {
+            anyhow::bail!("DirectComposition is unavailable for native view hosting");
+        };
+        composition.create_native_view_visual()
+    }
+
+    /// Detaches a native view container visual from the window's composition tree.
+    pub fn remove_native_view_visual(&mut self, visual: &IDCompositionVisual) -> Result<()> {
+        if let Some(WindowComposition::Direct(composition)) = &mut self.composition {
+            composition.remove_native_view_visual(visual)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes the z-order, position, clip rect, and visibility of native
+    /// view container visuals beneath the GPUI swap chain.
+    pub fn sync_native_view_visuals(
+        &mut self,
+        placements: &[NativeViewVisualPlacement<'_>],
+    ) -> Result<()> {
+        if let Some(WindowComposition::Direct(composition)) = &mut self.composition {
+            composition.sync_native_view_visuals(placements)?;
+        }
+        Ok(())
     }
 
     pub fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -704,6 +789,7 @@ impl D3D11Renderer {
         let (composition, applied) =
             WindowComposition::new(&dxgi_device, hwnd, background_appearance, &swap_chain)?;
         self.composition = Some(composition);
+        self.composition_generation = self.composition_generation.wrapping_add(1);
         self.force_full_present = true;
 
         Ok(applied)
@@ -716,9 +802,10 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.set_shows_native_views(!scene.native_views.is_empty())?;
         debug_assert_eq!(
             self.target_alpha_enabled,
-            target_alpha_enabled_for(self.background_appearance)
+            target_alpha_enabled_for(self.background_appearance) || self.shows_native_views
         );
         // Bound the present queue without blocking indefinitely on a stalled compositor.
         if let Some(waitable) = self
@@ -935,8 +1022,7 @@ impl D3D11Renderer {
                 self.draw_polychrome_sprites(*texture_id, range.start, range.len())
             }
             PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range.clone()]),
-            // Native views are only composited on macOS.
-            PrimitiveBatch::NativeViews(_) => Ok(()),
+            PrimitiveBatch::NativeViews(range) => self.draw_native_views(range.start, range.len()),
         }
         .with_context(|| {
             format!(
@@ -973,6 +1059,7 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.set_background_appearance(background_appearance)?;
+        self.set_shows_native_views(!scene.native_views.is_empty())?;
         self.damage.invalidate();
         self.render(scene, clear_color(self.background_appearance))?;
         self.read_render_target()
@@ -1212,6 +1299,22 @@ impl D3D11Renderer {
                 &devices.device,
                 &devices.device_context,
                 &scene.polychrome_sprites,
+            )?;
+        }
+
+        if !scene.native_views.is_empty() {
+            let native_view_bounds: Vec<NativeViewBounds> = scene
+                .native_views
+                .iter()
+                .map(|native_view| NativeViewBounds {
+                    bounds: native_view.bounds,
+                    content_mask: native_view.content_mask,
+                })
+                .collect();
+            self.pipelines.native_view_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &native_view_bounds,
             )?;
         }
 
@@ -1560,6 +1663,22 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn draw_native_views(&mut self, start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.native_view_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            start as u32,
+            len as u32,
+        )
+    }
+
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1763,6 +1882,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device, target_alpha_enabled)?,
         )?;
+        let native_view_pipeline = PipelineState::new(
+            device,
+            "native_view_pipeline",
+            ShaderModule::NativeView,
+            4,
+            create_blend_state_for_native_view_cutout(device)?,
+        )?;
         let backdrop_downsample_pipeline = PipelineState::new(
             device,
             "backdrop_downsample_pipeline",
@@ -1797,6 +1923,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            native_view_pipeline,
             backdrop_downsample_pipeline,
             backdrop_blur_pipeline,
             backdrop_composite_pipeline,
@@ -1864,23 +1991,154 @@ impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        let root_visual = unsafe { comp_device.CreateVisual() }?;
+        let native_views_visual = unsafe { comp_device.CreateVisual() }?;
+        let swap_chain_visual = unsafe { comp_device.CreateVisual() }?;
+        unsafe {
+            root_visual.AddVisual(&native_views_visual, false, None)?;
+            root_visual.AddVisual(&swap_chain_visual, true, &native_views_visual)?;
+            comp_target.SetRoot(&root_visual)?;
+        }
 
         Ok(Self {
             comp_device,
             comp_target,
-            comp_visual,
+            root_visual,
+            native_views_visual,
+            swap_chain_visual,
+            attached_native_visuals: Vec::new(),
         })
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
-            self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.swap_chain_visual.SetContent(swap_chain)?;
+            self.comp_target.SetRoot(&self.root_visual)?;
             self.comp_device.Commit()?;
         }
         Ok(())
     }
+
+    fn create_native_view_visual(&self) -> Result<IDCompositionVisual> {
+        Ok(unsafe { self.comp_device.CreateVisual() }?)
+    }
+
+    fn remove_native_view_visual(&mut self, visual: &IDCompositionVisual) -> Result<()> {
+        let target_raw = visual.as_raw();
+        let before = self.attached_native_visuals.len();
+        self.attached_native_visuals
+            .retain(|attached| attached.visual.as_raw() != target_raw);
+        if self.attached_native_visuals.len() != before {
+            unsafe {
+                let _ = self.native_views_visual.RemoveVisual(visual);
+                self.comp_device.Commit()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_native_view_visuals(
+        &mut self,
+        placements: &[NativeViewVisualPlacement<'_>],
+    ) -> Result<()> {
+        let visible_placements: Vec<&NativeViewVisualPlacement<'_>> = placements
+            .iter()
+            .filter(|placement| {
+                placement.visible
+                    && !placement.bounds.is_empty()
+                    && !placement.clip_bounds.is_empty()
+            })
+            .collect();
+
+        if visible_placements.is_empty() && self.attached_native_visuals.is_empty() {
+            return Ok(());
+        }
+
+        let order_matches = visible_placements.len() == self.attached_native_visuals.len()
+            && visible_placements
+                .iter()
+                .zip(self.attached_native_visuals.iter())
+                .all(|(placement, attached)| placement.visual.as_raw() == attached.visual.as_raw());
+
+        let mut needs_commit = false;
+
+        if !order_matches {
+            unsafe {
+                self.native_views_visual.RemoveAllVisuals()?;
+            }
+            self.attached_native_visuals.clear();
+            for placement in &visible_placements {
+                let (offset_x, offset_y, clip_rect) = visual_geometry(placement);
+                unsafe {
+                    placement.visual.SetOffsetX2(offset_x)?;
+                    placement.visual.SetOffsetY2(offset_y)?;
+                    let clip = D2D_RECT_F {
+                        left: clip_rect[0],
+                        top: clip_rect[1],
+                        right: clip_rect[2],
+                        bottom: clip_rect[3],
+                    };
+                    placement.visual.SetClip2(&clip)?;
+                    self.native_views_visual
+                        .AddVisual(placement.visual, true, None)?;
+                }
+                self.attached_native_visuals.push(AttachedNativeVisual {
+                    visual: placement.visual.clone(),
+                    offset_x,
+                    offset_y,
+                    clip_rect,
+                });
+            }
+            needs_commit = true;
+        } else {
+            for (placement, attached) in visible_placements
+                .iter()
+                .zip(self.attached_native_visuals.iter_mut())
+            {
+                let (offset_x, offset_y, clip_rect) = visual_geometry(placement);
+                if attached.offset_x != offset_x {
+                    unsafe { placement.visual.SetOffsetX2(offset_x)? };
+                    attached.offset_x = offset_x;
+                    needs_commit = true;
+                }
+                if attached.offset_y != offset_y {
+                    unsafe { placement.visual.SetOffsetY2(offset_y)? };
+                    attached.offset_y = offset_y;
+                    needs_commit = true;
+                }
+                if attached.clip_rect != clip_rect {
+                    let clip = D2D_RECT_F {
+                        left: clip_rect[0],
+                        top: clip_rect[1],
+                        right: clip_rect[2],
+                        bottom: clip_rect[3],
+                    };
+                    unsafe { placement.visual.SetClip2(&clip)? };
+                    attached.clip_rect = clip_rect;
+                    needs_commit = true;
+                }
+            }
+        }
+
+        if needs_commit {
+            unsafe { self.comp_device.Commit()? };
+        }
+        Ok(())
+    }
+}
+
+fn visual_geometry(placement: &NativeViewVisualPlacement<'_>) -> (f32, f32, [f32; 4]) {
+    let offset_x = placement.bounds.origin.x.0 as f32;
+    let offset_y = placement.bounds.origin.y.0 as f32;
+    let clip_left = (placement.clip_bounds.origin.x.0 as f32 - offset_x).max(0.0);
+    let clip_top = (placement.clip_bounds.origin.y.0 as f32 - offset_y).max(0.0);
+    let clip_right = (placement.clip_bounds.right().0 as f32 - offset_x).max(clip_left);
+    let clip_bottom = (placement.clip_bounds.bottom().0 as f32 - offset_y).max(clip_top);
+    (
+        offset_x,
+        offset_y,
+        [clip_left, clip_top, clip_right, clip_bottom],
+    )
 }
 
 impl DirectXGlobalElements {
@@ -2247,6 +2505,13 @@ struct BackdropBlurPass {
     source_scale: f32,
     source_min: [f32; 2],
     source_max: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct NativeViewBounds {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: ContentMask<ScaledPixels>,
 }
 
 #[derive(Clone, Copy)]
@@ -2660,6 +2925,27 @@ fn create_depth_stencil_state(
     }
 }
 
+/// Erases GPUI pixels beneath a native view cutout using Porter-Duff
+/// destination-out so the DirectComposition visual behind the swap chain shows
+/// through with antialiased rounded corners.
+#[inline]
+fn create_blend_state_for_native_view_cutout(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 /// The reduction and blur passes write their target outright; there is nothing
 /// underneath them to blend with.
 #[inline]
@@ -2870,6 +3156,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        NativeView,
         BackdropDownsample,
         BackdropBlur,
         BackdropComposite,
@@ -2916,6 +3203,10 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::NativeView, ShaderStage::Vertex) => compiled_shader!("native_view_vs"),
+            (ShaderModule::NativeView, ShaderStage::Fragment) => {
+                compiled_shader!("native_view_ps")
             }
             (ShaderModule::BackdropDownsample, ShaderStage::Vertex) => {
                 compiled_shader!("backdrop_downsample_vs")
@@ -3157,6 +3448,79 @@ mod tests {
             assert!(blurred.0[3].abs_diff(expected_alpha) <= 1);
             assert_eq!(image_pixel(58, 58)?.0, [255, 0, 0, 255]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_view_cutout_erases_background_and_allows_overlays() -> Result<()> {
+        use gpui::{Corners, HitboxId, Hsla, NativeViewId, PaintNativeView, blue, rgb};
+
+        let window = TestWindow::new()?;
+        let devices = DirectXDevices::new(false)?;
+        let mut renderer = new_test_renderer(window.0, &devices)?;
+        renderer.try_resize(size(DevicePixels(64), DevicePixels(64)))?;
+
+        let rect = |x, y, width, height| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        };
+        let full_mask = ContentMask::new(rect(0., 0., 64., 64.));
+        let rounded_mask = ContentMask {
+            bounds: rect(8., 8., 48., 48.),
+            corner_radii: Corners::all(ScaledPixels(12.)),
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: rect(0., 0., 64., 64.),
+            content_mask: full_mask,
+            background: blue().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: rect(8., 8., 48., 48.),
+            content_mask: rounded_mask,
+            background: Default::default(),
+        });
+        scene.insert_primitive(Quad {
+            bounds: rect(20., 20., 20., 20.),
+            content_mask: full_mask,
+            background: red().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(Quad {
+            bounds: rect(44., 24., 10., 10.),
+            content_mask: full_mask,
+            background: Hsla::from(rgb(0x00ff00)).opacity(0.5).into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+        assert!(renderer.target_alpha_enabled);
+
+        // Background outside the native view remains opaque blue.
+        assert_eq!(image.get_pixel(2, 2).0, [0, 0, 255, 255]);
+        // Pixel inside the bounding rect but outside the 12px rounded corner stays opaque blue.
+        assert_eq!(image.get_pixel(9, 9).0, [0, 0, 255, 255]);
+        // Uncovered interior of the native view is erased to transparent black.
+        assert_eq!(image.get_pixel(14, 32).0, [0, 0, 0, 0]);
+        // Opaque GPUI overlay painted after the native view restores full alpha on top.
+        assert_eq!(image.get_pixel(30, 30).0, [255, 0, 0, 255]);
+        // Translucent GPUI overlay painted after the native view writes premultiplied alpha.
+        let translucent = image.get_pixel(48, 28).0;
+        assert_eq!(translucent[0], 0);
+        assert!(translucent[1].abs_diff(128) <= 2);
+        assert_eq!(translucent[2], 0);
+        assert!(translucent[3].abs_diff(128) <= 2);
+
+        // Returning to a scene without native views restores opaque alpha suppression.
+        let empty_scene = Scene::default();
+        let _ = renderer.render_to_image(&empty_scene, WindowBackgroundAppearance::Opaque)?;
+        assert!(!renderer.target_alpha_enabled);
         Ok(())
     }
 

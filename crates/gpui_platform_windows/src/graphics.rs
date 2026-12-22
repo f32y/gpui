@@ -1,18 +1,32 @@
 #[cfg(feature = "d3d11")]
 pub(crate) use gpui_renderer_d3d11::{
-    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession, system_blur_enabled,
+    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession, NativeViewVisualPlacement,
+    system_blur_enabled,
 };
 
 #[cfg(not(feature = "d3d11"))]
-pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession, system_blur_enabled};
+pub(crate) use unavailable::{
+    GraphicsRenderer, GraphicsSession, NativeViewVisualPlacement, system_blur_enabled,
+};
 
 #[cfg(not(feature = "d3d11"))]
 mod unavailable {
     use std::sync::Arc;
 
     use anyhow::Result;
-    use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
+    use gpui::{
+        Bounds, DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance,
+    };
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+
+    #[expect(dead_code)]
+    pub(crate) struct NativeViewVisualPlacement<'a> {
+        pub(crate) visual: &'a IDCompositionVisual,
+        pub(crate) bounds: Bounds<DevicePixels>,
+        pub(crate) clip_bounds: Bounds<DevicePixels>,
+        pub(crate) visible: bool,
+    }
 
     #[derive(Clone)]
     pub(crate) enum GraphicsSession {}
@@ -101,6 +115,32 @@ mod unavailable {
         }
 
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+            match *self {}
+        }
+
+        pub(crate) fn supports_native_views(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn composition_generation(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn create_native_view_visual(&self) -> Result<IDCompositionVisual> {
+            match *self {}
+        }
+
+        pub(crate) fn remove_native_view_visual(
+            &mut self,
+            _visual: &IDCompositionVisual,
+        ) -> Result<()> {
+            match *self {}
+        }
+
+        pub(crate) fn sync_native_view_visuals(
+            &mut self,
+            _placements: &[NativeViewVisualPlacement<'_>],
+        ) -> Result<()> {
             match *self {}
         }
     }

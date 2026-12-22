@@ -1676,3 +1676,43 @@ float4 backdrop_composite_fragment(BackdropBlurSpriteFragmentInput input): SV_Ta
         * content_mask_alpha(input.position.xy, sprite.content_mask);
     return float4(color * coverage, coverage);
 }
+
+/*
+**
+**              Native views
+**
+*/
+
+struct NativeViewBounds {
+    Bounds bounds;
+    ContentMask content_mask;
+};
+
+StructuredBuffer<NativeViewBounds> native_views: register(t1);
+
+struct NativeViewFragmentInput {
+    nointerpolation uint native_view_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+NativeViewFragmentInput native_view_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint native_view_id = batch_start_index + instance_id;
+    NativeViewBounds native_view = native_views[native_view_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, native_view.bounds, native_view.content_mask.bounds);
+
+    NativeViewFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.native_view_id = native_view_id;
+    return output;
+}
+
+// Porter-Duff destination-out: the pipeline uses (Zero, InvSrcAlpha) so
+// returning alpha = coverage erases the interior to transparent black and
+// scales antialiased rounded corners cleanly over the DirectComposition visual
+// positioned behind the swap chain.
+float4 native_view_fragment(NativeViewFragmentInput input): SV_Target {
+    NativeViewBounds native_view = native_views[input.native_view_id];
+    float alpha = content_mask_alpha(input.position.xy, native_view.content_mask);
+    return float4(0.0, 0.0, 0.0, alpha);
+}

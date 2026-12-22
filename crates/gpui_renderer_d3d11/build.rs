@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHADER_MODULES: [&str; 11] = [
+const SHADER_MODULES: [&str; 12] = [
     "quad",
     "opaque_quad",
     "shadow",
@@ -14,6 +14,7 @@ const SHADER_MODULES: [&str; 11] = [
     "monochrome_sprite",
     "subpixel_sprite",
     "polychrome_sprite",
+    "native_view",
     "backdrop_downsample",
     "backdrop_blur",
     "backdrop_composite",

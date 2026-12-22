@@ -99,11 +99,12 @@ pub struct WindowsWindowState {
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) native_views: NativeViewsCell,
     pub mouse_position: Cell<Point<Pixels>>,
 }
 
 pub(crate) struct WindowsWindowInner {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
@@ -210,6 +211,7 @@ impl WindowsWindowState {
             frame_request,
             direct_manipulation,
             a11y: RefCell::new(None),
+            native_views: RefCell::new(WindowsNativeViews::default()),
             mouse_position: Cell::new(Point::default()),
         })
     }
@@ -436,6 +438,10 @@ pub(crate) struct Callbacks {
     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+    pub(crate) hit_test_native_view:
+        Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>>,
+    pub(crate) native_view_focused: Cell<Option<Box<dyn FnMut(NativeViewId)>>>,
+    pub(crate) key_down_before_native_view: Cell<Option<Box<dyn FnMut(KeyDownEvent) -> bool>>>,
 }
 
 struct WindowCreateContext {
@@ -1213,8 +1219,48 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn attach_windows_native_view(
+        &self,
+        id: NativeViewId,
+        host: Box<dyn WindowsNativeViewHost>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        self.inner.attach_windows_native_view(id, host)
+    }
+
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.inner.set_focused_native_view(id);
+    }
+
+    fn on_hit_test_native_view(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.inner
+            .state
+            .callbacks
+            .hit_test_native_view
+            .set(Some(callback));
+    }
+
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.inner
+            .state
+            .callbacks
+            .native_view_focused
+            .set(Some(callback));
+    }
+
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.inner
+            .state
+            .callbacks
+            .key_down_before_native_view
+            .set(Some(callback));
+    }
+
     fn draw(&self, scene: &Scene) {
         self.state.renderer.borrow_mut().draw(scene).log_err();
+        self.inner.sync_native_views_after_draw(scene);
     }
 
     #[cfg(feature = "test-support")]

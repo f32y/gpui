@@ -129,17 +129,33 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
-            WM_XBUTTONDOWN => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
+            WM_LBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Left, msg, wparam, lparam)
             }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
+            WM_RBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Right, msg, wparam, lparam)
+            }
+            WM_MBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Middle, msg, wparam, lparam)
+            }
+            WM_XBUTTONDOWN => {
+                self.handle_xbutton_msg(handle, msg, wparam, lparam, Self::handle_mouse_down_msg)
+            }
+            WM_LBUTTONUP => {
+                self.handle_mouse_up_msg(handle, MouseButton::Left, msg, wparam, lparam)
+            }
+            WM_RBUTTONUP => {
+                self.handle_mouse_up_msg(handle, MouseButton::Right, msg, wparam, lparam)
+            }
+            WM_MBUTTONUP => {
+                self.handle_mouse_up_msg(handle, MouseButton::Middle, msg, wparam, lparam)
+            }
             WM_XBUTTONUP => {
-                self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
+                self.handle_xbutton_msg(handle, msg, wparam, lparam, Self::handle_mouse_up_msg)
+            }
+            WM_CAPTURECHANGED => {
+                self.handle_native_view_capture_changed();
+                None
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
@@ -207,6 +223,7 @@ impl WindowsWindowInner {
             callback();
             self.state.callbacks.moved.set(Some(callback));
         }
+        self.notify_native_views_window_moved();
         Some(0)
     }
 
@@ -390,6 +407,17 @@ impl WindowsWindowInner {
         }
         self.state.mouse_position.set(new_position);
 
+        if let Some(skip_gpui) = self.route_mouse_move_to_native_view(
+            new_position,
+            lparam.signed_loword() as i32,
+            lparam.signed_hiword() as i32,
+            wparam,
+            pressed_button.is_some(),
+        ) && skip_gpui
+        {
+            return Some(0);
+        }
+
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -405,6 +433,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_leave_msg(&self) -> Option<isize> {
+        self.route_mouse_leave_to_native_view();
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -492,73 +521,106 @@ impl WindowsWindowInner {
         &self,
         handle: HWND,
         button: MouseButton,
+        msg: u32,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-        let x = lparam.signed_loword();
-        let y = lparam.signed_hiword();
-        let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
+        let x = lparam.signed_loword() as i32;
+        let y = lparam.signed_hiword() as i32;
+        let physical_point = point(DevicePixels(x), DevicePixels(y));
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
+        let logical_position = logical_point(x as f32, y as f32, scale_factor);
+        let hit_native_view = self.hit_test_native_view(logical_position);
+
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            if let Some(id) = hit_native_view {
+                self.route_mouse_down_to_native_view(id, button, msg, wparam, x, y, click_count);
+                return Some(0);
+            }
+            return Some(1);
+        };
 
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
-            position: logical_point(x as f32, y as f32, scale_factor),
+            position: logical_position,
             modifiers: current_modifiers(),
             click_count,
             first_mouse: false,
         });
-        let handled = !func(input).propagate;
+        let result = func(input);
         self.state.callbacks.input.set(Some(func));
 
-        if handled { Some(0) } else { Some(1) }
+        let kept_by_gpui = !result.propagate || result.default_prevented;
+        if let Some(id) = hit_native_view
+            && !kept_by_gpui
+        {
+            self.route_mouse_down_to_native_view(id, button, msg, wparam, x, y, click_count);
+            return Some(0);
+        }
+
+        if !result.propagate { Some(0) } else { Some(1) }
     }
 
     fn handle_mouse_up_msg(
         &self,
         _handle: HWND,
         button: MouseButton,
+        msg: u32,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { ReleaseCapture().log_err() };
 
+        let x = lparam.signed_loword() as i32;
+        let y = lparam.signed_hiword() as i32;
+        let forwarded = self.route_mouse_up_to_native_view(button, msg, wparam, x, y);
+
         let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
+            return if forwarded { Some(0) } else { Some(1) };
         };
-        let x = lparam.signed_loword() as f32;
-        let y = lparam.signed_hiword() as f32;
         let click_count = self.state.click_state.current_count.get();
         let scale_factor = self.state.scale_factor.get();
 
         let input = PlatformInput::MouseUp(MouseUpEvent {
             button,
-            position: logical_point(x, y, scale_factor),
+            position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
 
-        if handled { Some(0) } else { Some(1) }
+        if handled || forwarded {
+            Some(0)
+        } else {
+            Some(1)
+        }
     }
 
     fn handle_xbutton_msg(
         &self,
         handle: HWND,
+        msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        handler: impl Fn(&Self, HWND, MouseButton, LPARAM) -> Option<isize>,
+        handler: impl Fn(&Self, HWND, MouseButton, u32, WPARAM, LPARAM) -> Option<isize>,
     ) -> Option<isize> {
         let nav_dir = match wparam.hiword() {
             XBUTTON1 => NavigationDirection::Back,
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        handler(
+            self,
+            handle,
+            MouseButton::Navigate(nav_dir),
+            msg,
+            wparam,
+            lparam,
+        )
     }
 
     fn handle_mouse_wheel_msg(
@@ -567,12 +629,30 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let scale_factor = self.state.scale_factor.get();
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        let logical_position =
+            logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+
+        if self.route_mouse_wheel_to_native_view(
+            logical_position,
+            WM_MOUSEWHEEL,
+            wparam,
+            cursor_point.x,
+            cursor_point.y,
+        ) {
+            return Some(0);
+        }
+
         let modifiers = current_modifiers();
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
-        let scale_factor = self.state.scale_factor.get();
         let wheel_scroll_amount = match modifiers.shift {
             true => self
                 .system_settings()
@@ -588,13 +668,8 @@ impl WindowsWindowInner {
 
         let wheel_distance =
             (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
-            position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
+            position: logical_position,
             delta: ScrollDelta::Lines(match modifiers.shift {
                 true => Point {
                     x: wheel_distance,
@@ -621,10 +696,28 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let scale_factor = self.state.scale_factor.get();
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        let logical_position =
+            logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+
+        if self.route_mouse_wheel_to_native_view(
+            logical_position,
+            WM_MOUSEHWHEEL,
+            wparam,
+            cursor_point.x,
+            cursor_point.y,
+        ) {
+            return Some(0);
+        }
+
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
-        let scale_factor = self.state.scale_factor.get();
         let wheel_scroll_chars = self
             .system_settings()
             .mouse_wheel_settings
@@ -633,13 +726,8 @@ impl WindowsWindowInner {
 
         let wheel_distance =
             (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
-            position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
+            position: logical_position,
             delta: ScrollDelta::Lines(Point {
                 x: wheel_distance,
                 y: 0.0,
@@ -1237,14 +1325,19 @@ impl WindowsWindowInner {
             return None;
         }
         let cursor = if self.state.cursor_visible.load(Ordering::Relaxed) {
-            self.state.current_cursor.get()
+            if lparam.loword() as u32 == HTCLIENT {
+                self.native_view_cursor()
+                    .or_else(|| self.state.current_cursor.get())
+            } else {
+                self.state.current_cursor.get()
+            }
         } else {
             None
         };
         unsafe {
             SetCursor(cursor);
         };
-        Some(0)
+        Some(1)
     }
 
     fn handle_system_settings_changed(
@@ -1577,7 +1670,7 @@ impl Drop for ImeContext {
     }
 }
 
-fn handle_key_event<F>(
+pub(crate) fn handle_key_event<F>(
     wparam: WPARAM,
     lparam: LPARAM,
     state: &WindowsWindowState,

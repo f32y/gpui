@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use crate::DevicePixels;
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
     AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
@@ -24,6 +26,90 @@ impl NativeViewId {
     /// Makes an ID for a test that needs one without a window to attach a view to.
     pub fn for_test(id: u64) -> Self {
         Self(id)
+    }
+}
+
+/// Window-owned callback bridge given to a [`WindowsNativeViewHost`] once attached.
+///
+/// Allows visual-hosted Windows views (such as WebView2 `ICoreWebView2CompositionController`)
+/// to report focus changes, cursor updates, and pre-view accelerator keys back into GPUI
+/// synchronously from Win32/COM callbacks.
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub struct WindowsNativeViewBridge(Rc<dyn WindowsNativeViewBridgeInner>);
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub trait WindowsNativeViewBridgeInner: 'static {
+    fn notify_focused(&self);
+    fn handle_key_down(&self, virtual_key: u32, lparam: isize) -> bool;
+    fn invalidate_cursor(&self);
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsNativeViewBridge {
+    /// Constructs a bridge from a platform implementation.
+    #[doc(hidden)]
+    pub fn from_inner(inner: Rc<dyn WindowsNativeViewBridgeInner>) -> Self {
+        Self(inner)
+    }
+
+    /// Tells GPUI that platform keyboard focus moved into this native view.
+    pub fn notify_focused(&self) {
+        self.0.notify_focused();
+    }
+
+    /// Offers a Win32 key-down event (`virtual_key`, `lparam`) to GPUI's reserved-action and
+    /// pending-chord keybinding dispatcher before the native view handles it. Returns `true` if
+    /// GPUI consumed the shortcut and the native view should suppress it.
+    pub fn handle_key_down(&self, virtual_key: u32, lparam: isize) -> bool {
+        self.0.handle_key_down(virtual_key, lparam)
+    }
+
+    /// Notifies the host window that [`WindowsNativeViewHost::cursor`] changed so the active
+    /// cursor updates immediately when this view is hovered.
+    pub fn invalidate_cursor(&self) {
+        self.0.invalidate_cursor();
+    }
+}
+
+/// Host delegate implemented by DirectComposition visual-hosted native views on Windows
+/// (for example WebView2 `ICoreWebView2CompositionController`).
+#[cfg(target_os = "windows")]
+pub trait WindowsNativeViewHost: 'static {
+    /// Supplies the host window bridge immediately after attachment.
+    fn set_bridge(&self, _bridge: WindowsNativeViewBridge) {}
+
+    /// Supplies the container `IDCompositionVisual` (`*mut c_void` COM pointer borrowed for this
+    /// call) created on the window's `IDCompositionDevice`. Called on initial attachment and again
+    /// whenever DirectComposition is rebuilt after GPU device recovery.
+    fn set_visual_target(&self, visual: NonNull<c_void>);
+
+    /// Updates the view's physical pixel bounds, visibility, and DPI scale factor after a frame.
+    /// GPUI offsets and clips the container visual to `bounds_px.origin` and `content_mask`, so
+    /// hosted content lays out at `(0, 0, bounds_px.size)`.
+    fn set_layout(&self, bounds_px: Bounds<DevicePixels>, visible: bool, scale_factor: f32);
+
+    /// Called when the host window moves (`WM_MOVE`) so popups/dropdowns track screen coordinates.
+    fn on_window_moved(&self) {}
+
+    /// Called when GPUI transfers keyboard focus into or out of this native view.
+    fn set_focused(&self, focused: bool);
+
+    /// Forwards a Win32 mouse message (`WM_MOUSEMOVE`, `WM_*BUTTONDOWN`, `WM_*BUTTONUP`,
+    /// `WM_MOUSELEAVE`) with coordinates in physical pixels relative to this view's top-left
+    /// corner (`(0, 0)` for `WM_MOUSELEAVE`).
+    fn on_mouse_message(&self, msg: u32, wparam: usize, x_px: i32, y_px: i32);
+
+    /// Forwards a Win32 wheel message (`WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`) with coordinates in
+    /// physical pixels relative to this view's top-left corner. Returns `true` if consumed, or
+    /// `false` to pass scrolling through to GPUI.
+    fn on_mouse_wheel(&self, msg: u32, wparam: usize, x_px: i32, y_px: i32) -> bool;
+
+    /// Returns the native Win32 `HCURSOR` handle (`*mut c_void`) to display while hovering this
+    /// view, or `None` to keep GPUI's default cursor.
+    fn cursor(&self) -> Option<NonNull<c_void>> {
+        None
     }
 }
 
@@ -112,6 +198,32 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        window.next_native_view_id += 1;
+        let state = Rc::new(NativeViewState {
+            id,
+            window: window.handle,
+            focus_handle: cx.focus_handle(),
+            background: Cell::new(Hsla::transparent_black()),
+            shown_hitbox: Cell::new(None),
+            reserved_actions: RefCell::default(),
+            _attachment: attachment,
+        });
+        window.native_views.push(Rc::downgrade(&state));
+        Ok(Self(state))
+    }
+
+    /// Attaches a DirectComposition visual-hosted native view to a Windows GPUI window.
+    #[cfg(target_os = "windows")]
+    pub fn new_windows(
+        host: Box<dyn WindowsNativeViewHost>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let id = NativeViewId(window.next_native_view_id);
+        let attachment = window
+            .platform_window
+            .attach_windows_native_view(id, host)
+            .context("this window does not support DirectComposition native views")?;
         window.next_native_view_id += 1;
         let state = Rc::new(NativeViewState {
             id,

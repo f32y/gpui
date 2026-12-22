@@ -78,6 +78,10 @@ mod prompts;
 pub use a11y::A11ySubtreeBuilder;
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
+#[cfg(target_os = "windows")]
+pub use native_view::{
+    WindowsNativeViewBridge, WindowsNativeViewBridgeInner, WindowsNativeViewHost,
+};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]

@@ -47,6 +47,7 @@ windows = { workspace = true, features = [
     "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_System_SystemServices",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
