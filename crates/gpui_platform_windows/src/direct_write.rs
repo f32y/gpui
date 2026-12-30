@@ -3,11 +3,12 @@ use std::{
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use gpui_util::{ResultExt, collections::FxHashMap, maybe};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     Win32::{
@@ -104,6 +105,7 @@ struct DirectWriteComponents {
     system_ui_font_name: SharedString,
     default_font_fallback: Option<IDWriteFontFallback>,
     system_subpixel_rendering: bool,
+    system_font_refresh: Mutex<Option<Instant>>,
 }
 
 impl Drop for DirectWriteComponents {
@@ -167,6 +169,7 @@ impl DirectWriteTextSystem {
             system_ui_font_name,
             default_font_fallback,
             system_subpixel_rendering,
+            system_font_refresh: Mutex::new(None),
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
@@ -191,6 +194,40 @@ impl DirectWriteTextSystem {
             }),
         })
     }
+
+    fn font_collections(&self) -> (IDWriteFontCollection1, IDWriteFontCollection1) {
+        let state = self.state.read();
+        (
+            state.system_font_collection.clone(),
+            state.custom_font_collection.clone(),
+        )
+    }
+
+    /// Refreshes the cached system font collection outside `self.state` so
+    /// `GetSystemFontCollection(..., checkForUpdates = true)` never blocks
+    /// concurrent `layout_line` / glyph operations, with a short cooldown to
+    /// prevent back-to-back FontCache IPC storms when probing missing fallbacks.
+    fn refresh_system_font_collection_if_stale(&self) -> Option<IDWriteFontCollection1> {
+        const REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+        let mut last_refresh = self.components.system_font_refresh.lock();
+        if last_refresh.is_some_and(|instant| instant.elapsed() < REFRESH_COOLDOWN) {
+            return None;
+        }
+        let mut refreshed = None;
+        let result = unsafe {
+            self.components
+                .factory
+                .GetSystemFontCollection(false, &mut refreshed, true)
+        }
+        .log_err();
+        *last_refresh = Some(Instant::now());
+        result?;
+        let refreshed = refreshed?;
+        if self.state.read().system_font_collection != refreshed {
+            self.state.write().system_font_collection = refreshed.clone();
+        }
+        Some(refreshed)
+    }
 }
 
 impl PlatformTextSystem for DirectWriteTextSystem {
@@ -199,18 +236,49 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn all_font_names(&self) -> Vec<String> {
-        self.state.read().all_font_names(&self.components)
+        let (system_collection, custom_collection) = self.font_collections();
+        let mut result =
+            get_font_names_from_collection(&system_collection, &self.components.locale);
+        result.extend(get_font_names_from_collection(
+            &custom_collection,
+            &self.components.locale,
+        ));
+        result
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let lock = self.state.upgradable_read();
-        if let Some(font_id) = lock.font_to_font_id.get(font) {
-            Ok(*font_id)
-        } else {
-            RwLockUpgradableReadGuard::upgrade(lock)
-                .select_and_cache_font(&self.components, font)
-                .with_context(|| format!("Failed to select font: {:?}", font))
+        let (system_collection, custom_collection) = {
+            let state = self.state.read();
+            if let Some(&font_id) = state.font_to_font_id.get(font) {
+                return Ok(font_id);
+            }
+            (
+                state.system_font_collection.clone(),
+                state.custom_font_collection.clone(),
+            )
+        };
+
+        let mut info = select_font_info(
+            &self.components,
+            font,
+            &custom_collection,
+            &system_collection,
+        );
+        if info.is_none() {
+            let refreshed = self.refresh_system_font_collection_if_stale();
+            let (latest_system, latest_custom) = self.font_collections();
+            let active_system = refreshed.as_ref().unwrap_or(&latest_system);
+            if *active_system != system_collection || latest_custom != custom_collection {
+                info = select_font_info(&self.components, font, &latest_custom, active_system);
+            }
         }
+
+        let info = info.with_context(|| format!("Failed to select font: {:?}", font))?;
+        let mut state = self.state.write();
+        if let Some(&font_id) = state.font_to_font_id.get(font) {
+            return Ok(font_id);
+        }
+        Ok(state.cache_font_info(font, info))
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -271,51 +339,47 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
-    fn select_and_cache_font(
+    fn cache_font_info(&mut self, font: &Font, info: FontInfo) -> FontId {
+        let font_id = FontId(self.fonts.len());
+        let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
+        self.fonts.push(info);
+        self.font_info_cache.insert(font_face_key, font_id);
+        self.font_to_font_id.insert(font.clone(), font_id);
+        font_id
+    }
+
+    /// Caches a fallback `IDWriteFontFace3` handed to `DrawGlyphRun` without
+    /// refreshing the system font collection under `self.state.write()`.
+    fn cache_fallback_font_face(
         &mut self,
         components: &DirectWriteComponents,
         font: &Font,
+        font_face: &IDWriteFontFace3,
     ) -> Option<FontId> {
-        let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let info = [&this.custom_font_collection, &this.system_font_collection]
-                .into_iter()
-                .find_map(|font_collection| unsafe {
-                    DirectWriteState::make_font_from_font_collection(
-                        font,
-                        font_collection,
-                        &components.factory,
-                        &this.system_font_collection,
-                        &components.system_ui_font_name,
-                        components.default_font_fallback.as_ref(),
-                    )
-                })?;
-
-            let font_id = FontId(this.fonts.len());
-            let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-            this.fonts.push(info);
-            this.font_info_cache.insert(font_face_key, font_id);
-            Some(font_id)
-        };
-
-        let mut font_id = select_font(self, font);
-        if font_id.is_none() {
-            // try updating system fonts and reselect
-            let mut collection = None;
-            let font_collection_updated = unsafe {
-                components
-                    .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
-            }
-            .log_err()
-            .is_some();
-            if font_collection_updated && let Some(collection) = collection {
-                self.system_font_collection = collection;
-            }
-            font_id = select_font(self, font);
-        };
-        let font_id = font_id?;
-        self.font_to_font_id.insert(font.clone(), font_id);
-        Some(font_id)
+        let info = select_font_info(
+            components,
+            font,
+            &self.custom_font_collection,
+            &self.system_font_collection,
+        )
+        .or_else(|| {
+            let features = unsafe {
+                Self::generate_font_features(&components.factory, &font.features).log_err()?
+            };
+            let fallbacks = if font.family.as_str() != components.system_ui_font_name.as_str() {
+                components.default_font_fallback.clone()
+            } else {
+                None
+            };
+            Some(FontInfo {
+                font_family_h: HSTRING::from(font.family.as_str()),
+                font_face: font_face.clone(),
+                features,
+                fallbacks,
+                font_collection: self.system_font_collection.clone(),
+            })
+        })?;
+        Some(self.cache_font_info(font, info))
     }
 
     fn add_fonts(
@@ -1132,16 +1196,26 @@ impl DirectWriteState {
             })
         }
     }
+}
 
-    fn all_font_names(&self, components: &DirectWriteComponents) -> Vec<String> {
-        let mut result =
-            get_font_names_from_collection(&self.system_font_collection, &components.locale);
-        result.extend(get_font_names_from_collection(
-            &self.custom_font_collection,
-            &components.locale,
-        ));
-        result
-    }
+fn select_font_info(
+    components: &DirectWriteComponents,
+    font: &Font,
+    custom_font_collection: &IDWriteFontCollection1,
+    system_font_collection: &IDWriteFontCollection1,
+) -> Option<FontInfo> {
+    [custom_font_collection, system_font_collection]
+        .into_iter()
+        .find_map(|font_collection| unsafe {
+            DirectWriteState::make_font_from_font_collection(
+                font,
+                font_collection,
+                &components.factory,
+                system_font_collection,
+                &components.system_ui_font_name,
+                components.default_font_fallback.as_ref(),
+            )
+        })
 }
 
 struct ColorLayer {
@@ -1452,7 +1526,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                         Some(&font_id) => font_id,
                         None => context
                             .text_system
-                            .select_and_cache_font(context.components, &font)
+                            .cache_fallback_font_face(context.components, &font, font_face)
                             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
                     };
                     context
@@ -1749,8 +1823,8 @@ fn get_font_names_from_collection(
     locale: &HSTRING,
 ) -> Vec<String> {
     unsafe {
-        let mut result = Vec::new();
         let family_count = collection.GetFontFamilyCount();
+        let mut result = Vec::with_capacity(family_count as usize);
         for index in 0..family_count {
             let Some(font_family) = collection.GetFontFamily(index).log_err() else {
                 continue;
@@ -2692,6 +2766,83 @@ mod tests {
                 "default_font_fallback should keep CJK off Yu Gothic UI / JhengHei UI, got {fallback_families:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn all_font_names_and_font_selection_operate_outside_state_lock() -> Result<()> {
+        use super::{get_font_names_from_collection, select_font_info};
+        use gpui::font;
+
+        let text_system = Arc::new(DirectWriteTextSystem::new()?);
+        let segoe_id = text_system.font_id(&font("Segoe UI"))?;
+
+        // Snapshot COM collection handles and prove both enumeration and font lookup
+        // execute cleanly while `self.state.write()` is held (simulating `layout_line`).
+        let (system_collection, custom_collection) = text_system.font_collections();
+        {
+            let _write_guard = text_system.state.write();
+            let names =
+                get_font_names_from_collection(&system_collection, &text_system.components.locale);
+            assert!(
+                names.iter().any(|name| name.eq_ignore_ascii_case("Segoe UI")),
+                "system font collection should contain Segoe UI"
+            );
+            let custom_names =
+                get_font_names_from_collection(&custom_collection, &text_system.components.locale);
+            assert!(custom_names.is_empty());
+
+            let selected = select_font_info(
+                &text_system.components,
+                &font("Consolas"),
+                &custom_collection,
+                &system_collection,
+            );
+            assert!(selected.is_some());
+        }
+
+        // Missing font lookup triggers a single system font collection refresh outside the
+        // state lock; an immediate second miss respects the refresh cooldown.
+        assert!(text_system.components.system_font_refresh.lock().is_none());
+        assert!(
+            text_system
+                .font_id(&font("__gpui_nonexistent_test_font_a__"))
+                .is_err()
+        );
+        let first_refresh = *text_system.components.system_font_refresh.lock();
+        assert!(first_refresh.is_some());
+        assert!(
+            text_system
+                .font_id(&font("__gpui_nonexistent_test_font_b__"))
+                .is_err()
+        );
+        assert_eq!(
+            *text_system.components.system_font_refresh.lock(),
+            first_refresh
+        );
+
+        // Concurrent `all_font_names` + `font_id` + `layout_line` must complete without deadlock.
+        let bg_system = Arc::clone(&text_system);
+        let handle = std::thread::spawn(move || {
+            let names = bg_system.all_font_names();
+            assert!(names.iter().any(|name| name.eq_ignore_ascii_case("Segoe UI")));
+            let consolas = bg_system.font_id(&font("Consolas")).unwrap();
+            assert_eq!(bg_system.font_id(&font("Consolas")).unwrap(), consolas);
+        });
+
+        for _ in 0..32 {
+            let layout = text_system.layout_line(
+                "Concurrent DirectWrite layout check",
+                px(14.0),
+                &[FontRun {
+                    font_id: segoe_id,
+                    len: "Concurrent DirectWrite layout check".len(),
+                }],
+            );
+            assert!(layout.width > px(0.0));
+        }
+
+        handle.join().expect("background font thread panicked");
         Ok(())
     }
 }
