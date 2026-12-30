@@ -1,7 +1,10 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{ThreadId, current},
     time::Duration,
 };
@@ -22,8 +25,8 @@ use windows::Win32::{
 
 use crate::{HWND, SafeHwnd, WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD};
 use gpui::{
-    PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, TimerResolutionGuard,
-    frame_stats,
+    BackgroundDispatcher, PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant,
+    TimerResolutionGuard, execute_background_runnable, frame_stats,
 };
 
 const SLOW_MAIN_THREAD_TASK: Duration = Duration::from_millis(5);
@@ -34,6 +37,7 @@ pub(crate) struct WindowsDispatcher {
     main_thread_id: ThreadId,
     pub(crate) platform_window_handle: SafeHwnd,
     validation_number: usize,
+    background_dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
 }
 
 impl WindowsDispatcher {
@@ -41,6 +45,7 @@ impl WindowsDispatcher {
         main_sender: PriorityQueueSender<RunnableVariant>,
         platform_window_handle: HWND,
         validation_number: usize,
+        background_dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
     ) -> Self {
         let main_thread_id = current().id();
         let platform_window_handle = platform_window_handle.into();
@@ -51,6 +56,7 @@ impl WindowsDispatcher {
             platform_window_handle,
             validation_number,
             wake_posted: AtomicBool::new(false),
+            background_dispatcher,
         }
     }
 
@@ -112,11 +118,7 @@ impl WindowsDispatcher {
 
     #[inline(always)]
     pub(crate) fn execute_runnable(runnable: RunnableVariant) {
-        let location = runnable.metadata().location;
-        let spawned = runnable.metadata().spawned;
-        gpui::profiler::update_running_task(spawned, location);
-        runnable.run();
-        gpui::profiler::save_task_timing();
+        execute_background_runnable(runnable);
     }
 }
 
@@ -126,10 +128,15 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
+        if priority == Priority::RealtimeAudio {
+            panic!("RealtimeAudio priority should use spawn_realtime, not dispatch");
+        }
+        if let Some(background) = &self.background_dispatcher {
+            background.dispatch(runnable, priority);
+            return;
+        }
         let priority = match priority {
-            Priority::RealtimeAudio => {
-                panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
-            }
+            Priority::RealtimeAudio => unreachable!(),
             Priority::High => TP_CALLBACK_PRIORITY_HIGH,
             Priority::Medium => TP_CALLBACK_PRIORITY_NORMAL,
             Priority::Low => TP_CALLBACK_PRIORITY_LOW,
@@ -167,6 +174,15 @@ impl PlatformDispatcher for WindowsDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+        if let Some(background) = &self.background_dispatcher {
+            match background.dispatch_after(duration, runnable) {
+                Ok(()) => return,
+                Err(runnable) => {
+                    self.dispatch_on_threadpool_after(runnable, duration);
+                    return;
+                }
+            }
+        }
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 

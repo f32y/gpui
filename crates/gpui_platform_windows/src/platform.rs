@@ -197,13 +197,30 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
-        Self::new_with_gpu_preference(headless, false)
+        Self::new_inner(headless, false, None)
+    }
+
+    /// Creates a Windows platform using a caller-supplied [`BackgroundDispatcher`] for
+    /// background task execution and timers.
+    pub fn new_with_background_dispatcher(
+        headless: bool,
+        background_dispatcher: Arc<dyn BackgroundDispatcher>,
+    ) -> Result<Self> {
+        Self::new_inner(headless, false, Some(background_dispatcher))
     }
 
     /// Set the GPU preference before any graphics devices are created.
     pub fn new_with_gpu_preference(
         headless: bool,
         prioritize_integrated_gpu: bool,
+    ) -> Result<Self> {
+        Self::new_inner(headless, prioritize_integrated_gpu, None)
+    }
+
+    fn new_inner(
+        headless: bool,
+        prioritize_integrated_gpu: bool,
+        background_dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
     ) -> Result<Self> {
         anyhow::ensure!(
             headless || cfg!(feature = "d3d11"),
@@ -238,6 +255,7 @@ impl WindowsPlatform {
             main_sender: Some(main_sender),
             main_receiver: Some(main_receiver),
             dispatcher: None,
+            background_dispatcher,
         };
         // A hidden top-level window rather than a message-only one, since only
         // top-level windows receive system broadcasts such as `WM_DISPLAYCHANGE`
@@ -1654,6 +1672,7 @@ struct PlatformWindowCreateContext {
     main_sender: Option<PriorityQueueSender<RunnableVariant>>,
     main_receiver: Option<PriorityQueueReceiver<RunnableVariant>>,
     dispatcher: Option<Arc<WindowsDispatcher>>,
+    background_dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
 }
 
 fn has_package_identity() -> bool {
@@ -1984,6 +2003,7 @@ unsafe extern "system" fn window_procedure(
             main_sender,
             hwnd,
             creation_context.validation_number,
+            creation_context.background_dispatcher.take(),
         )));
 
         return match WindowsPlatformInner::new(creation_context) {

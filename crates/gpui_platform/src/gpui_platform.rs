@@ -7,6 +7,7 @@ pub use gpui::Platform;
 pub use gpui_platform_web::WebBackendPreference;
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Returns a background executor for the current platform.
 pub fn background_executor() -> gpui::BackgroundExecutor {
@@ -15,6 +16,20 @@ pub fn background_executor() -> gpui::BackgroundExecutor {
 
 pub fn application() -> gpui::Application {
     gpui::Application::with_platform(current_platform(false))
+}
+
+/// Builds a GPUI application backed by a caller-provided [`gpui::BackgroundDispatcher`].
+///
+/// On Windows, the dispatcher handles background tasks and timers for the platform.
+/// On platforms that do not support injecting an external background dispatcher, this
+/// falls back to [`application`].
+pub fn application_with_background_dispatcher(
+    background_dispatcher: Arc<dyn gpui::BackgroundDispatcher>,
+) -> gpui::Application {
+    gpui::Application::with_platform(current_platform_with_background_dispatcher(
+        false,
+        background_dispatcher,
+    ))
 }
 
 pub fn headless() -> gpui::Application {
@@ -56,6 +71,29 @@ pub fn single_threaded_web() -> gpui::Application {
 pub fn web_init() {
     console_error_panic_hook::set_once();
     gpui_platform_web::init_logging();
+}
+
+/// Returns the default [`Platform`] for the current OS, optionally using a caller-provided
+/// [`gpui::BackgroundDispatcher`] where supported.
+pub fn current_platform_with_background_dispatcher(
+    headless: bool,
+    background_dispatcher: Arc<dyn gpui::BackgroundDispatcher>,
+) -> Rc<dyn Platform> {
+    #[cfg(target_os = "windows")]
+    {
+        Rc::new(
+            gpui_platform_windows::WindowsPlatform::new_with_background_dispatcher(
+                headless,
+                background_dispatcher,
+            )
+            .expect("failed to initialize Windows platform"),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = background_dispatcher;
+        current_platform(headless)
+    }
 }
 
 /// Returns the default [`Platform`] for the current OS.

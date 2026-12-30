@@ -1657,6 +1657,36 @@ pub enum TasksIncluded {
     CompletedAndRunning,
 }
 
+/// External background task dispatcher that can be injected into a platform's
+/// background executor (for example, a host-managed OS thread pool shared with Tokio).
+pub trait BackgroundDispatcher: Send + Sync + 'static {
+    /// Dispatches a background runnable at the requested scheduling priority.
+    fn dispatch(&self, runnable: RunnableVariant, priority: Priority);
+
+    /// Optionally dispatches a background runnable after `duration`.
+    ///
+    /// Return `Ok(())` if handled, or `Err(runnable)` to fall back to the platform's
+    /// built-in timer implementation.
+    fn dispatch_after(
+        &self,
+        duration: Duration,
+        runnable: RunnableVariant,
+    ) -> Result<(), RunnableVariant> {
+        let _ = duration;
+        Err(runnable)
+    }
+}
+
+/// Executes a background [`RunnableVariant`] wrapped in GPUI's task profiler hooks.
+#[inline(always)]
+pub fn execute_background_runnable(runnable: RunnableVariant) {
+    let location = runnable.metadata().location;
+    let spawned = runnable.metadata().spawned;
+    crate::profiler::update_running_task(spawned, location);
+    runnable.run();
+    crate::profiler::save_task_timing();
+}
+
 /// This type is public so that our test macro can generate and use it, but it should not
 /// be considered part of our public API.
 #[doc(hidden)]
