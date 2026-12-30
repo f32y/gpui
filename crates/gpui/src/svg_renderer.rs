@@ -2,6 +2,7 @@ use crate::{
     AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size,
     swap_rgba_pa_to_bgra,
 };
+use gpui_scheduler::Instant;
 use gpui_util::collections::FxHashMap;
 use image::Frame;
 use parking_lot::Mutex;
@@ -11,6 +12,7 @@ use std::{
     hash::Hash,
     path::Path,
     sync::{Arc, LazyLock, OnceLock},
+    time::Duration,
 };
 
 #[cfg(target_os = "macos")]
@@ -95,6 +97,7 @@ pub struct RenderSvgParams {
 pub struct SvgRenderer {
     asset_source: Arc<dyn AssetSource>,
     usvg_options: Arc<usvg::Options<'static>>,
+    enriched_fontdb: Arc<OnceLock<Mutex<FontDatabase>>>,
 }
 
 /// A parsed SVG document that can be rasterized at any scale.
@@ -116,6 +119,17 @@ pub struct SvgTextFont<'a> {
     pub weight: &'a str,
     /// The `font-style`.
     pub style: &'a str,
+}
+
+/// Result of attempting to trim idle memory-mapped SVG font files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvgFontCacheTrim {
+    /// No font file mappings were retained.
+    Empty,
+    /// Retained font mappings were released after the idle window elapsed.
+    Trimmed,
+    /// Font mappings were used recently; retry after the returned remaining duration.
+    Active(Duration),
 }
 
 /// The size in which to rasterize the SVG.
@@ -161,8 +175,9 @@ impl SvgRenderer {
                     fix_generic_font_families(&mut db);
                     Mutex::new(FontDatabase {
                         database: Arc::new(db),
-                        owned_faces: FxHashMap::default(),
-                        remaining_owned_bytes: MAX_OWNED_FONT_BYTES,
+                        mapped_faces: Vec::new(),
+                        remaining_mapped_bytes: MAX_MAPPED_FONT_BYTES,
+                        last_used_at: Instant::now(),
                         fallback_faces: FxHashMap::default(),
                     })
                 });
@@ -179,11 +194,13 @@ impl SvgRenderer {
                     db.query(&sans_query)
                         .or_else(|| db.faces().next().map(|f| f.id))
                 })?;
-                Some(fontdb.lock().owned_face(db, id))
+                fontdb.lock().map_face(db, id);
+                Some(id)
             }
         });
         let default_fallback_selection = usvg::FontResolver::default_fallback_selector();
-        let fallback_selection = Box::new(
+        let fallback_selection = Box::new({
+            let enriched_fontdb = enriched_fontdb.clone();
             move |ch: char, fonts: &[usvg::fontdb::ID], db: &mut Arc<usvg::fontdb::Database>| {
                 let mut select = |fonts: &[usvg::fontdb::ID]| {
                     if is_emoji_presentation(ch) {
@@ -200,14 +217,10 @@ impl SvgRenderer {
                     return select(fonts);
                 };
                 let face = cached_fallback_face(fontdb, ch, fonts, select)?;
-                let owned_face = fontdb.lock().owned_face(db, face);
-                Some(if fonts.contains(&owned_face) {
-                    face
-                } else {
-                    owned_face
-                })
-            },
-        );
+                fontdb.lock().map_face(db, face);
+                Some(face)
+            }
+        });
         let options = usvg::Options {
             font_resolver: usvg::FontResolver {
                 select_font: font_resolver,
@@ -218,6 +231,39 @@ impl SvgRenderer {
         Self {
             asset_source,
             usvg_options: Arc::new(options),
+            enriched_fontdb,
+        }
+    }
+
+    /// Unmaps all read-only memory-mapped font files retained by the SVG font database,
+    /// returning `true` when at least one font mapping was released.
+    pub fn trim_font_cache(&self) -> bool {
+        let Some(fontdb) = self.enriched_fontdb.get() else {
+            return false;
+        };
+        fontdb.lock().unmap_all()
+    }
+
+    /// Unmaps retained SVG font file mappings when no SVG text font lookup occurred within
+    /// `idle_for`.
+    pub fn trim_font_cache_if_idle(&self, idle_for: Duration) -> SvgFontCacheTrim {
+        let Some(fontdb) = self.enriched_fontdb.get() else {
+            return SvgFontCacheTrim::Empty;
+        };
+        let mut guard = fontdb.lock();
+        if guard.mapped_faces.is_empty() {
+            return SvgFontCacheTrim::Empty;
+        }
+        let elapsed = guard.last_used_at.elapsed();
+        if let Some(remaining) = idle_for.checked_sub(elapsed)
+            && !remaining.is_zero()
+        {
+            return SvgFontCacheTrim::Active(remaining);
+        }
+        if guard.unmap_all() {
+            SvgFontCacheTrim::Trimmed
+        } else {
+            SvgFontCacheTrim::Empty
         }
     }
 
@@ -364,75 +410,69 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
     Ok(pixmap)
 }
 
-const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MAPPED_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 struct FontDatabase {
     database: Arc<usvg::fontdb::Database>,
-    owned_faces: FxHashMap<usvg::fontdb::ID, usvg::fontdb::ID>,
-    remaining_owned_bytes: u64,
+    mapped_faces: Vec<usvg::fontdb::ID>,
+    remaining_mapped_bytes: u64,
+    last_used_at: Instant,
     fallback_faces: FxHashMap<(usvg::fontdb::ID, char), Option<usvg::fontdb::ID>>,
 }
 
 impl FontDatabase {
-    fn owned_face(
-        &mut self,
-        db: &mut Arc<usvg::fontdb::Database>,
-        id: usvg::fontdb::ID,
-    ) -> usvg::fontdb::ID {
-        let Some(usvg::fontdb::Source::File(path)) = db.face(id).map(|face| face.source.clone())
-        else {
-            return id;
-        };
-        if !self.owned_faces.contains_key(&id) {
-            self.own_font_file(&path);
+    fn map_face(&mut self, db: &mut Arc<usvg::fontdb::Database>, id: usvg::fontdb::ID) {
+        self.last_used_at = Instant::now();
+        match self.database.face(id).map(|face| &face.source) {
+            Some(usvg::fontdb::Source::File(path)) => {
+                let path = path.clone();
+                if self.map_font_file(id, &path) {
+                    *db = self.database.clone();
+                }
+            }
+            Some(usvg::fontdb::Source::SharedFile(_, _)) => {
+                if !Arc::ptr_eq(db, &self.database) {
+                    *db = self.database.clone();
+                }
+            }
+            _ => {}
         }
-        *db = self.database.clone();
-        self.owned_faces.get(&id).copied().unwrap_or(id)
     }
 
-    fn own_font_file(&mut self, path: &Path) {
-        let file_faces = self
-            .database
-            .faces()
-            .filter(|face| {
-                matches!(&face.source, usvg::fontdb::Source::File(face_path) if face_path == path)
-            })
-            .map(|face| (face.id, face.index))
-            .collect::<Vec<_>>();
-        let remaining_owned_bytes = self.remaining_owned_bytes;
-        let data = std::fs::metadata(path).and_then(|metadata| {
-            (metadata.len() <= remaining_owned_bytes)
-                .then(|| std::fs::read(path))
-                .transpose()
-        });
-        let owned_ids = match data {
-            Ok(Some(data)) if data.len() as u64 <= remaining_owned_bytes => {
-                let size = data.len() as u64;
-                let owned_ids = Arc::make_mut(&mut self.database)
-                    .load_font_source(usvg::fontdb::Source::Binary(Arc::new(data)));
-                if !owned_ids.is_empty() {
-                    self.remaining_owned_bytes -= size;
-                }
-                owned_ids
-            }
-            Ok(_) => Default::default(),
+    fn map_font_file(&mut self, id: usvg::fontdb::ID, path: &Path) -> bool {
+        let file_len = match std::fs::metadata(path) {
+            Ok(metadata) => metadata.len(),
             Err(error) => {
-                log::warn!("Failed to read font {path:?}: {error}");
-                Default::default()
+                log::warn!("Failed to stat font {path:?}: {error}");
+                return false;
             }
         };
-        for (id, index) in file_faces {
-            let owned_id = owned_ids
-                .iter()
-                .copied()
-                .find(|owned_id| {
-                    self.database
-                        .face(*owned_id)
-                        .is_some_and(|face| face.index == index)
-                })
-                .unwrap_or(id);
-            self.owned_faces.insert(id, owned_id);
+        if file_len > self.remaining_mapped_bytes {
+            return false;
         }
+        // SAFETY: System/installed font files are read-only assets; `fontdb` already maps
+        // `Source::File` entries via `memmap2` during glyph lookup. Retaining the shared
+        // read-only mapping avoids repeated open/map/unmap overhead without copying large font
+        // files into private heap memory.
+        if unsafe { Arc::make_mut(&mut self.database).make_shared_face_data(id) }.is_some() {
+            self.mapped_faces.push(id);
+            self.remaining_mapped_bytes -= file_len;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unmap_all(&mut self) -> bool {
+        if self.mapped_faces.is_empty() {
+            return false;
+        }
+        let db = Arc::make_mut(&mut self.database);
+        for id in self.mapped_faces.drain(..) {
+            db.make_face_data_unshared(id);
+        }
+        self.remaining_mapped_bytes = MAX_MAPPED_FONT_BYTES;
+        true
     }
 }
 
@@ -645,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn owns_font_bytes_within_budget() -> Result<()> {
+    fn maps_font_files_within_budget_and_trims_back_to_file() -> Result<()> {
         let font_path = |name| {
             std::env::temp_dir().join(format!(
                 "gpui-svg-renderer-{}-{name}.ttf",
@@ -660,26 +700,92 @@ mod tests {
         database.load_font_file(&lilex_path)?;
         let mut fonts = FontDatabase {
             database: Arc::new(database),
-            owned_faces: FxHashMap::default(),
-            remaining_owned_bytes: IBM_PLEX_REGULAR.len() as u64,
+            mapped_faces: Vec::new(),
+            remaining_mapped_bytes: IBM_PLEX_REGULAR.len() as u64,
+            last_used_at: Instant::now(),
             fallback_faces: FxHashMap::default(),
         };
         let mut db = fonts.database.clone();
         let face_ids = db.faces().map(|face| face.id).collect::<Vec<_>>();
         let (plex_id, lilex_id) = (face_ids[0], face_ids[1]);
 
-        let owned_plex_id = fonts.owned_face(&mut db, plex_id);
-        let owned_lilex_id = fonts.owned_face(&mut db, lilex_id);
-        std::fs::write(&plex_path, b"changed")?;
-        let data_len = |id| db.with_face_data(id, |data, _| data.len());
-        let data_lens = (data_len(plex_id), data_len(owned_plex_id));
+        fonts.map_face(&mut db, plex_id);
+        fonts.map_face(&mut db, lilex_id);
+
+        assert!(matches!(
+            db.face(plex_id).map(|face| &face.source),
+            Some(usvg::fontdb::Source::SharedFile(_, _))
+        ));
+        assert!(matches!(
+            db.face(lilex_id).map(|face| &face.source),
+            Some(usvg::fontdb::Source::File(_))
+        ));
+        assert_eq!(fonts.remaining_mapped_bytes, 0);
+        assert_eq!(
+            db.with_face_data(plex_id, |data, _| data.len()),
+            Some(IBM_PLEX_REGULAR.len())
+        );
+
+        assert!(fonts.unmap_all());
+        assert!(!fonts.unmap_all());
+        assert_eq!(fonts.remaining_mapped_bytes, MAX_MAPPED_FONT_BYTES);
+        assert!(matches!(
+            fonts.database.face(plex_id).map(|face| &face.source),
+            Some(usvg::fontdb::Source::File(_))
+        ));
+
+        // Drop local snapshot before deleting temp files on Windows.
+        drop(db);
         std::fs::remove_file(&plex_path)?;
         std::fs::remove_file(&lilex_path)?;
+        Ok(())
+    }
 
-        assert_eq!(data_lens, (Some(7), Some(IBM_PLEX_REGULAR.len())));
-        assert_eq!(owned_lilex_id, lilex_id);
-        assert_eq!(fonts.remaining_owned_bytes, 0);
-        assert_eq!(fonts.owned_face(&mut db, plex_id), owned_plex_id);
+    #[test]
+    fn trim_font_cache_if_idle_respects_idle_window() -> Result<()> {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        assert!(!renderer.trim_font_cache());
+        assert_eq!(
+            renderer.trim_font_cache_if_idle(Duration::ZERO),
+            SvgFontCacheTrim::Empty
+        );
+        assert!(renderer.enriched_fontdb.get().is_none());
+
+        let plex_path =
+            std::env::temp_dir().join(format!("gpui-svg-renderer-idle-{}.ttf", std::process::id()));
+        std::fs::write(&plex_path, IBM_PLEX_REGULAR)?;
+
+        let mut database = Database::new();
+        database.load_font_file(&plex_path)?;
+        let face_id = database.faces().next().unwrap().id;
+        let mut fonts = FontDatabase {
+            database: Arc::new(database),
+            mapped_faces: Vec::new(),
+            remaining_mapped_bytes: MAX_MAPPED_FONT_BYTES,
+            last_used_at: Instant::now(),
+            fallback_faces: FxHashMap::default(),
+        };
+        let mut db = fonts.database.clone();
+        fonts.map_face(&mut db, face_id);
+        drop(db);
+
+        let _ = renderer.enriched_fontdb.set(Mutex::new(fonts));
+
+        assert!(matches!(
+            renderer.trim_font_cache_if_idle(Duration::from_secs(60)),
+            SvgFontCacheTrim::Active(remaining) if !remaining.is_zero()
+        ));
+        assert_eq!(
+            renderer.trim_font_cache_if_idle(Duration::ZERO),
+            SvgFontCacheTrim::Trimmed
+        );
+        assert_eq!(
+            renderer.trim_font_cache_if_idle(Duration::ZERO),
+            SvgFontCacheTrim::Empty
+        );
+        assert!(!renderer.trim_font_cache());
+
+        std::fs::remove_file(&plex_path)?;
         Ok(())
     }
 
@@ -690,8 +796,9 @@ mod tests {
         let (base, fallback) = (face_ids[0], face_ids[1]);
         let fontdb = Mutex::new(FontDatabase {
             database: Arc::new(database),
-            owned_faces: FxHashMap::default(),
-            remaining_owned_bytes: 0,
+            mapped_faces: Vec::new(),
+            remaining_mapped_bytes: 0,
+            last_used_at: Instant::now(),
             fallback_faces: FxHashMap::default(),
         });
         let selections = Cell::new(0);
